@@ -1,0 +1,7 @@
+# Cordis 应用组合清单。
+#
+# 每一项是一个插件入口，name 可以是相对路径或 npm 包名。
+# Loader 会并发挂载所有条目，因此这里的排列顺序不决定启动顺序；
+# 顺序由各插件的 inject 服务依赖决定。
+- name: './src/index.ts'
+- name: './src/consumer.ts'
