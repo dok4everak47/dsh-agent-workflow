@@ -109,6 +109,8 @@ export interface Config {
   heartbeatMs: number
   /** 心跳超过这个时长没刷新，就认为持有者已死，运行可被对账成 interrupted。 */
   ownerTimeoutMs: number
+  /** 终态运行的保留天数；`0` 关闭清理。 */
+  runRetentionDays: number
 }
 
 export const ConfigSchema: Schema<Config> = Schema.object({
@@ -119,6 +121,7 @@ export const ConfigSchema: Schema<Config> = Schema.object({
   llmModel: Schema.string().default(''),
   heartbeatMs: Schema.number().step(1).min(1_000).max(600_000).default(10_000),
   ownerTimeoutMs: Schema.number().step(1).min(2_000).max(3_600_000).default(45_000),
+  runRetentionDays: Schema.number().step(1).min(0).max(3_650).default(30),
 })
 
 export interface DefineInput {
@@ -151,6 +154,8 @@ export class AgentWorkflow extends Service {
   private readonly config: Config
   /** 启动对账时被标成 interrupted 的 run，供诊断使用。 */
   private reconciledRunIds: string[] = []
+  /** 启动 GC 时删掉的 run，供诊断使用。 */
+  private collectedRunIds: string[] = []
   /** 进行中的运行（本实例持有的），用于取消与心跳。 */
   private readonly controllers = new Map<string, AbortController>()
   /** 本进程内唯一的实例标识：热替换后新实例 id 必然不同，旧实例的租约即失效。 */
@@ -211,6 +216,10 @@ export class AgentWorkflow extends Service {
     if (this.config.reconcileOnStart) {
       this.reconciledRunIds = await this.engine.reconcile()
     }
+
+    // 被动 GC：启动时清一次超期的终态运行。没有它，`open()` 要把历史全读进内存，
+    // 启动成本随使用次数线性增长。
+    this.collectedRunIds = await this.engine.collectGarbage(this.config.runRetentionDays * 86_400_000)
   }
 
   /**
@@ -280,6 +289,11 @@ export class AgentWorkflow extends Service {
     })
 
     return definition
+  }
+
+  /** 上次启动清理掉的运行数量（诊断用）。 */
+  get lastCollectedCount(): number {
+    return this.collectedRunIds.length
   }
 
   /** 列出所有工作流定义的摘要（最新版本），供工具与诊断使用。 */

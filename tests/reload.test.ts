@@ -30,6 +30,7 @@ const CONFIG = {
   llmModel: '',
   heartbeatMs: 10_000,
   ownerTimeoutMs: 45_000,
+  runRetentionDays: 30,
 }
 
 test('同一上下文里反复卸载/挂载都不会卡在 already-open', async () => {

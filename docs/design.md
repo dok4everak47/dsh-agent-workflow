@@ -581,7 +581,7 @@ export const Config: Schema<Config> = Schema.object({
   maxConcurrentRuns: Schema.number().step(1).min(1).max(8).default(2),
   stepTimeoutMs:     Schema.number().step(1).min(1000).default(60_000),
   maxStepAttempts:   Schema.number().step(1).min(1).max(10).default(3),
-  runRetentionDays:  Schema.number().step(1).min(1).default(30),
+  runRetentionDays:  Schema.number().step(1).min(0).default(30),   // 0 关闭
   domainName:        Schema.string().default('agent_workflow'),
 })
 ```
@@ -684,7 +684,8 @@ tests/
 ## 18. 存储容量与清理
 
 - 一个 run 记录的大小与步骤数线性相关；64 步 × 每步 output 的 JSON，需要给 output 设上限（建议单步 output ≤ 64 KiB，超出截断并在 `StepState` 标记 `truncated`）。
-- 清理策略：`runRetentionDays`，在 `ready()` 后跑一次被动 GC，删除已终态且超过保留期的 run。
+- 清理策略（已实现）：`runRetentionDays`（默认 30，`0` 关闭），在 `ready()` 后跑一次被动 GC，
+  删除已终态且超过保留期的 run。非终态不删——还有恢复的可能。
 - 不做自动压缩；`per-record` 布局天然让删除是单文件删除。
 
 ---

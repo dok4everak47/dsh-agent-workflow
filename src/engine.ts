@@ -548,6 +548,28 @@ export class WorkflowEngine {
     return touched
   }
 
+  /**
+   * 清理超期的终态运行。
+   *
+   * 只删 `completed` / `failed` / `cancelled`——非终态的运行还有人在等或还能恢复，
+   * 删掉等于丢数据。超期判据取 `finishedAt`（缺失时回退 `updatedAt`）。
+   *
+   * `retentionMs <= 0` 表示关闭清理，直接返回。
+   */
+  async collectGarbage(retentionMs: number): Promise<string[]> {
+    if (!Number.isFinite(retentionMs) || retentionMs <= 0) return []
+    const cutoff = this.now().getTime() - retentionMs
+    const removed: string[] = []
+
+    for (const [runId, run] of this.runs.entries()) {
+      if (!isTerminal(run.status)) continue
+      const stamp = Date.parse(run.finishedAt ?? run.updatedAt)
+      if (!Number.isFinite(stamp) || stamp >= cutoff) continue
+      if (await this.runs.delete(runId)) removed.push(runId)
+    }
+    return removed
+  }
+
   toView(run: RunRecord): RunView {
     const currentStep = run.order[run.cursor]
     const done = Object.values(run.steps).filter((s) => s.status === 'done').length

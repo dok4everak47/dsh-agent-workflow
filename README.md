@@ -121,6 +121,9 @@ pending ──▶ running ──▶ completed
     reconcileOnStart: true      # 启动时对账残留的未完成运行
     llmProvider: ''             # llm 步骤默认 provider
     llmModel: ''                # llm 步骤默认 model
+    heartbeatMs: 10000          # 活跃运行的心跳间隔
+    ownerTimeoutMs: 45000       # 心跳超时就认为持有者已死
+    runRetentionDays: 30        # 终态运行保留天数，0 表示不清理
 ```
 
 ---
@@ -227,7 +230,6 @@ npm run reload     # 改完源码后让运行中的 DSH 重新加载本插件（
 - **归属判定依赖心跳，不依赖 job 注册表**：`ctx.jobs` 是进程内的，看不到别的进程，所以运行靠自带租约
   （`owner.pid/host/instance/heartbeatAt`）判断死活。跨主机共享同一存储时只能信任心跳，
   无法真正探活远端进程。
-- **没有自动清理**：终态运行会一直留在存储里。`runRetentionDays` 配置项尚未实现。
 - **单步输出无上限**：大输出会让 run 记录变大。截断策略待定。
 
 ---
