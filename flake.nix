@@ -9,16 +9,28 @@
     self,
     nixpkgs,
   }: let
-    system = "aarch64-darwin";
-    pkgs = import nixpkgs {
-      inherit system;
-    };
+    # Keep every platform the project is developed on, so `nix develop`
+    # works on Linux and macOS hosts alike.
+    systems = [
+      "aarch64-linux"
+      "x86_64-linux"
+      "aarch64-darwin"
+      "x86_64-darwin"
+    ];
+
+    forAllSystems = nixpkgs.lib.genAttrs systems;
   in {
-    devShells.${system}.default = pkgs.mkShell {
-      packages = with pkgs; [
-        nodejs
-        typescript
-      ];
-    };
+    devShells = forAllSystems (system: let
+      pkgs = import nixpkgs {
+        inherit system;
+      };
+    in {
+      default = pkgs.mkShell {
+        packages = with pkgs; [
+          nodejs
+          typescript
+        ];
+      };
+    });
   };
 }

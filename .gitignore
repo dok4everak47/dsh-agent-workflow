@@ -21,3 +21,7 @@ npm-debug.log*
 # Env
 .env
 .env.local
+
+# macOS AppleDouble metadata
+._*
+.DS_Store

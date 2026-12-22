@@ -1,0 +1,11 @@
+# agent-workflow bundle layer.
+#
+# 这里只负责把插件行插进 profile 的 Cordis 组合。
+# - 服务与状态机：src/index.ts（注册 ctx.agentWorkflow）
+# - 工具面在 P2 加入，届时在同一行 config 里开关
+#
+# 注意：bundle 的 patch 是「补丁层」，profile 的 cordis.patch.yml 在它之后应用，
+# 因此用户可以用 id 覆盖这里的 config 而不需要改本文件。
+- insert:
+    - id: agent-workflow
+      name: '@local/dsh-agent-workflow'

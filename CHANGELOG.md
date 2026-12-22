@@ -1,0 +1,62 @@
+# Changelog
+
+## 1.1.0
+
+### 新增
+
+- **输入插值**：`{{params.<name>}}` / `{{steps.<id>.output[.<path>]}}`。在 executor 之前统一解析，
+  所有步骤类型自动获得同一套语义。整体占位符保留 JSON 类型，嵌入字符串时 `JSON.stringify`，
+  引用不存在抛 `E_DEF_INVALID`。
+  没有它，`llm` 步骤只能从文字描述里猜上游结果——实测出现过模型回答「我没有实际执行这条命令」。
+- **`npm run reload`**：改完源码让运行中的 DSH 重新加载，不用重启。走 profile 重编译，
+  能加载新装/新改的 `link:` 包。脚本会顺带标记入口文件，保证只改数据时也会重读磁盘。
+
+### 修复
+
+- **`tool` 步骤现在能调用 `bash` / `read` 等宿主工具**。之前从根上下文的 `ctx.tools` 分发，
+  而这类工具注册在 Agent 作用域里，会报 `unknown tool "bash"`。改为优先用
+  `agent.scope.ctx.tools`，无 agent 时回退。
+- **热替换时不再卡在 `already-open`**：新实例 `open()` 撞上旧实例尚未关闭的域时等待重试，
+  而不是让整个插件挂载失败。卸载清理改用 `ctx.effect` 注册，让 Cordis 在卸载时等待它。
+
+
+## 1.0.0
+
+从演示插件重写为可用的工作流引擎。旧版本（0.1.0）只有一个 `hello()` 和一个返回固定字符串的
+`run()`，演示 Cordis 的服务注册与依赖注入；它的 `changelog/` 产物描述的是那个已经不复存在的设计。
+
+### 新增
+
+- **持久化工作流定义**：定义是数据（名字、版本、参数、步骤），存进 `ctx.storageDomain`，
+  同名重复定义递增版本；运行固定所用版本，改定义不影响在飞的运行。
+- **持久化运行状态**：一次运行一条记录，落在 `~/.dsh/storages/agent_workflow/runs/`。
+- **DAG 执行**：按 `dependsOn` 计算稳定拓扑序；环、重复 id、未知依赖在写盘前被拒。
+- **崩溃恢复**：执行前先落盘意图，重启后 `reconcile()` 标记 `interrupted`，`resume()` 从断点续跑，
+  已完成的步骤不重跑。
+- **重试 / 超时 / 取消**：`retry.maxAttempts` + 固定或指数退避；`timeoutMs` 覆盖默认值；
+  取消优先于失败判定。
+- **人工介入**：`human` 步骤落盘暂停在 `awaiting_input`，跨 turn / 跨重启可恢复。
+- **三种步骤执行器**：`tool`（调 `ctx.tools.execute`）、`llm`（调 `ctx.llm.stream`）、`human`。
+- **6 个模型工具**：`workflow_define` / `_start` / `_status` / `_resume` / `_cancel` / `_list`。
+- **可拦截的步骤事件**：`agentWorkflow/step` waterfall，可包裹每步执行；`agentWorkflow/run-end` 通知。
+- **bundle 形态**：`package.json` 声明 `dsh.bundle.patch`，可作为 profile 补丁层安装。
+- **31 个真实装配测试**：不 mock 存储，真的挂起 `storage` / `storage-json` / `storage-domain`。
+
+### 破坏性变更
+
+- 服务名从 `ctx.workflow` 改为 `ctx.agentWorkflow`，存储域为 `agent_workflow`。
+  避开内置的 `ctx.workflowEngine` 与 `workflow` 工具。
+- 删除了 `src/consumer.ts`（inject 演示）与 `src/test.ts`（旧的定时器演示）。
+- `package.json` 不再有运行时 `dependencies`：所有宿主能力改走 `peerDependencies`，
+  避免装出第二份 `@deepseek-ai/cordis` 导致 Service 注册表分裂。
+
+### 修复
+
+- 取消信号现在压过失败判定：调用方取消的运行标记为 `cancelled` 而不是 `failed`。
+- `resume()` 的取消传导原本会对任何传入的 signal 无条件 abort，已修正为仅在已中止时传导。
+- 存储域的迁移守卫不再在 `update()` 回调里抛异常——后端会把回调抛错视作写入失败，
+  `unknown-state` 还会隔离整个域。改成返回原记录 + 标志位，在 `await` 之后判定。
+
+### 已知限制
+
+见 [README](./README.md#已知限制)。

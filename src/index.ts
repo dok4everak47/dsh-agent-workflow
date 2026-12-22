@@ -1,62 +1,616 @@
-// Cordis 是 DeepSeek Harness 底层的插件框架。
-// - Context：服务仓库，插件通过 ctx 注册/获取服务、派发事件、注册副作用。
-// - Service：具名能力的基类，子类通过 super(ctx, 'name') 把自己挂到 ctx.<name> 上。
-import { Context, Service } from "@deepseek-ai/cordis"
+/**
+ * agent-workflow 服务入口。
+ *
+ * 这一层只做三件事：装配（打开存储域、建引擎、对账）、对外 API、事件。
+ * 状态机与执行循环在 engine.ts，数据模型在 domain.ts。
+ *
+ * 与内置 `workflow` 能力的区别（见 docs/design.md §1.1）：
+ * 内置 `ctx.workflowEngine` 执行模型当场写的脚本，明确不做 journaling/resume；
+ * 本服务执行**命名、版本化、持久化**的工作流定义，重启后可以继续。
+ */
+import { Context, Service } from '@deepseek-ai/cordis'
+import Schema from '@deepseek-ai/schemastery'
+import type { Domain } from '@deepseek-ai/dsh-storage-domain'
 
-// 模块增强（declaration merging）：把 workflow 字段合并进 Cordis 的 Context 接口。
-// 这是纯编译期操作，不产生运行时代码；作用是让其他插件写 ctx.workflow 时能通过类型检查。
-// 真正在运行时把服务注册到 ctx 上的，是下面构造函数里的 super(ctx, 'workflow')。
+import {
+  agentWorkflowDomain,
+  DefinitionVersionSchema,
+  StepSchema,
+  type DefinitionVersion,
+  type ParamSpec,
+  type RunStatus,
+  type StepInput,
+} from './domain.ts'
+import { createWorkflowTools } from './tools.ts'
+import {
+  isTerminal,
+  WorkflowEngine,
+  WorkflowError,
+  type JsonValue,
+  type RunView,
+  type StepExecution,
+  type StepExecutor,
+} from './engine.ts'
+
 declare module '@deepseek-ai/cordis' {
   interface Context {
-    workflow: AgentWorkflow
+    agentWorkflow: AgentWorkflow
+  }
+
+  interface Events {
+    /**
+     * 单步执行的拦截点（waterfall）。监听器拿到 (input, next)，
+     * 可以在 next() 前后加日志、指标、限流等，返回值替换该步的输出。
+     */
+    'agentWorkflow/step'(
+      input: { runId: string; stepId: string; kind: string; attempt: number },
+      next: () => Promise<JsonValue>,
+    ): Promise<JsonValue>
+
+    /** run 抵达终态或暂停时的通知。不可拦截，仅用于观测。 */
+    'agentWorkflow/run-end'(payload: { runId: string; name: string; status: RunStatus }): void
   }
 }
 
-/**
- * AgentWorkflow 服务。
- *
- * 继承 Service 后，这个类本身也是一个“类形态插件”（Cordis 支持的三种插件形态之一：
- * 函数、对象、Service 子类）。它既可以直接被 Loader 加载，也可以由别的插件通过
- * ctx.plugin(AgentWorkflow) 挂载。本项目采用后者，见文件末尾的 apply()。
- *
- * 服务名 'workflow' 是全局扁平命名空间里的 key，harness 自身占用了 tools / llm 等
- * 简单名字，自定义服务建议加前缀以免冲突。
- */
+/** 只取我们关心的那部分内容块形状，避免为了一个文本拼接去依赖完整的 ContentBlock 联合。 */
+type ContentBlockLike = { readonly type: string; readonly text?: string }
+
+/** 工具结果里我们关心的部分。 */
+interface ToolResultLike {
+  readonly isError: boolean
+  readonly content: readonly ContentBlockLike[]
+  readonly value?: JsonValue
+  readonly meta?: JsonValue
+  readonly error?: { readonly message: string }
+}
+
+/** 只取我们用到的 `ctx.tools` 方法，避免把宿主内部类型拖进公共签名。 */
+interface ToolsLike {
+  execute(input: {
+    calls: readonly Record<string, unknown>[]
+    signal: AbortSignal
+    agent?: unknown
+  }): Promise<{ results: readonly { readonly result: ToolResultLike }[] }>
+}
+
+function textOf(blocks: readonly ContentBlockLike[]): string {
+  return blocks
+    .filter((block) => block.type === 'text' && typeof block.text === 'string')
+    .map((block) => block.text as string)
+    .join('\n')
+}
+
+export interface Config {
+  /** 单步默认超时（毫秒），可被步骤自身的 timeoutMs 覆盖。 */
+  stepTimeoutMs: number
+  /** 存储域名。改它可以在同一个 profile 里跑隔离实例。 */
+  domainName: string
+  /** 启动时是否对账残留的未完成 run。 */
+  reconcileOnStart: boolean
+  /** `llm` 步骤的默认 provider；步骤自身可用 input.provider 覆盖。留空表示未配置。 */
+  llmProvider: string
+  /** `llm` 步骤的默认 model；步骤自身可用 input.model 覆盖。留空表示未配置。 */
+  llmModel: string
+}
+
+export const ConfigSchema: Schema<Config> = Schema.object({
+  stepTimeoutMs: Schema.number().step(1).min(1_000).max(3_600_000).default(60_000),
+  domainName: Schema.string().default('agent_workflow'),
+  reconcileOnStart: Schema.boolean().default(true),
+  llmProvider: Schema.string().default(''),
+  llmModel: Schema.string().default(''),
+})
+
+export interface DefineInput {
+  name: string
+  description: string
+  steps: StepInput[]
+  params?: Record<string, ParamSpec>
+}
+
+export interface StartOptions {
+  /** 传给步骤的参数。 */
+  params?: Record<string, JsonValue>
+  /** 调用方取消信号，会一并传导给每个步骤。 */
+  signal?: AbortSignal
+  /** 发起这次运行的会话，便于审计。 */
+  ownerSessionId?: string
+  /** 发起本次运行的 Agent。`tool` 步骤要靠它在正确的工具作用域里分发。 */
+  agent?: unknown
+}
+
 export class AgentWorkflow extends Service {
-  constructor(ctx: Context) {
-    // 第二个参数是服务名：注册成功后，任意插件都能通过 ctx.workflow 拿到本实例。
-    // 该注册是一个“可撤销的副作用”，当插件被卸载/热替换时，服务会自动从 ctx 上移除，
-    // 所有 inject 了它的插件也会随之卸载并在服务恢复后重新加载。
-    super(ctx, 'workflow')
-    console.log('[workflow] service mounted')
+  static inject = ['storageDomain'] as const
+  static Config = ConfigSchema
+
+  /** 存储域打开 + 对账完成。所有对外方法都会先等它。 */
+  readonly ready: Promise<void>
+
+  private domain?: Domain<typeof agentWorkflowDomain>
+  private engine?: WorkflowEngine
+  private readonly config: Config
+  /** 启动对账时被标成 interrupted 的 run，供诊断使用。 */
+  private reconciledRunIds: string[] = []
+  /** P1 还没有 job 层，运行是同步推进；这里记录用于取消。 */
+  private readonly controllers = new Map<string, AbortController>()
+
+  constructor(ctx: Context, config: Config) {
+    super(ctx, 'agentWorkflow')
+    this.config = config
+    this.ready = this.bootstrap()
+
+    // 清理用 ctx.effect 注册：Cordis 在 fiber 卸载时**会等待**它的 dispose，
+    // 从而保证旧实例的域先关掉、新实例再打开。把清理塞进 [Service.init] 的返回值
+    // 依赖的是另一套契约，热替换时更容易踩到 already-open。
+    ctx.effect(() => async () => {
+      for (const controller of this.controllers.values()) controller.abort('service disposed')
+      this.controllers.clear()
+      await this.domain?.close()
+      this.domain = undefined
+      this.engine = undefined
+    })
+
+    // 工具是**可选**能力：ctx.tools 由宿主装配（依赖 systemPrompt，链条很长）。
+    // 用 ctx.inject 而不是写进 static inject，是为了让「没有 tools 的上下文」
+    // 仍能挂载本服务（测试、精简 profile），而不是永远停在 PENDING。
+    ctx.inject(['tools'], (scoped) => {
+      const disposers = createWorkflowTools(this).map((tool) => scoped.tools.register(tool))
+      return () => {
+        for (const dispose of disposers) dispose()
+      }
+    })
   }
 
-  [Service.init]() {
-    return () => {
-      console.log('[workflow] service disposed');
+  private async bootstrap(): Promise<void> {
+    const domain = await this.openDomain()
+    this.domain = domain
+
+    this.engine = new WorkflowEngine({
+      defs: domain.table('defs'),
+      runs: domain.table('runs'),
+      executors: new Map<string, StepExecutor>(),
+      stepTimeoutMs: this.config.stepTimeoutMs,
+      wrapStep: (input, next) => this.ctx.waterfall('agentWorkflow/step', input, next),
+    })
+
+    // 内建 `tool` 执行器：让工作流步骤能调用任意已注册的工具。
+    // 注意这里查的是 `ctx.get('tools')` 而不是构造期捕获的实例——工具服务可能在
+    // 本插件之后才挂载，执行时再查才是正确的时序。
+    this.engine.registerExecutor('tool', (exec) => this.runToolStep(exec))
+    this.engine.registerExecutor('llm', (exec) => this.runLlmStep(exec))
+
+    if (this.config.reconcileOnStart) {
+      this.reconciledRunIds = await this.engine.reconcile()
+    }
+  }
+
+  /**
+   * 打开存储域，容忍「上一个实例还在关闭」的竞争。
+   *
+   * 开发期热替换时，Cordis 可能在新实例 bootstrap 的同时才跑完旧实例的 disposer，
+   * 于是 `open()` 撞上 `already-open`。这不是错误状态，只是时序问题——等它，
+   * 而不是让整个插件挂载失败。实测：不做这个重试时，一次源码热替换会让插件永久
+   * 变成 failed，工具从注册表里消失。
+   */
+  private async openDomain(attempts = 50): Promise<Domain<typeof agentWorkflowDomain>> {
+    let lastError: unknown
+    for (let attempt = 0; attempt < attempts; attempt += 1) {
+      try {
+        return await this.ctx.storageDomain.open(agentWorkflowDomain)
+      } catch (error) {
+        lastError = error
+        if ((error as { code?: string }).code !== 'already-open') throw error
+        await new Promise((resolve) => setTimeout(resolve, 100))
+      }
+    }
+    throw lastError
+  }
+
+  private async readyEngine(): Promise<WorkflowEngine> {
+    await this.ready
+    const engine = this.engine
+    if (!engine) throw new WorkflowError('E_STORAGE_UNAVAILABLE', 'storage domain is not open')
+    return engine
+  }
+
+  /**
+   * 注册一种步骤类型的执行器，返回注销函数。
+   * 内建的 `human` 由引擎直接处理，不需要注册；`tool` / `llm` 在后续阶段接入。
+   */
+  async registerExecutor(kind: string, executor: StepExecutor): Promise<() => void> {
+    const engine = await this.readyEngine()
+    return engine.registerExecutor(kind, executor)
+  }
+
+  /** 创建或更新一个工作流定义。同名重复调用会递增版本号。 */
+  async define(input: DefineInput): Promise<DefinitionVersion> {
+    const engine = await this.readyEngine()
+    const defs = (await this.domain)!.table('defs')
+
+    // 先归一化（补默认值、剔除未知字段），再算拓扑序：
+    // 让「环」「重复 id」「未知依赖」在写盘前就失败，且失败信息是 WorkflowError 而非 zod 原文。
+    const steps = input.steps.map((step) => StepSchema.parse(step))
+    WorkflowEngine.topoOrder(steps)
+
+    const existing = defs.get(input.name)
+    const version = (existing?.latestVersion ?? 0) + 1
+
+    const definition = DefinitionVersionSchema.parse({
+      name: input.name,
+      version,
+      description: input.description,
+      params: input.params ?? {},
+      steps,
+      createdAt: new Date().toISOString(),
+    })
+
+    await defs.put(input.name, {
+      name: input.name,
+      latestVersion: version,
+      versions: { ...(existing?.versions ?? {}), [String(version)]: definition },
+    })
+
+    return definition
+  }
+
+  /** 列出所有工作流定义的摘要（最新版本），供工具与诊断使用。 */
+  async listDefinitions(): Promise<
+    Array<{ name: string; version: number; description: string; stepCount: number }>
+  > {
+    await this.ready
+    const defs = this.domain?.table('defs')
+    if (!defs) return []
+    const out: Array<{ name: string; version: number; description: string; stepCount: number }> = []
+    for (const [, record] of defs.entries()) {
+      const latest = record.versions[String(record.latestVersion)]
+      if (!latest) continue
+      out.push({
+        name: latest.name,
+        version: latest.version,
+        description: latest.description,
+        stepCount: latest.steps.length,
+      })
+    }
+    out.sort((a, b) => a.name.localeCompare(b.name))
+    return out
+  }
+
+  /** 读取定义的最新版本；不存在时返回 undefined。 */
+  async getDefinition(name: string): Promise<DefinitionVersion | undefined> {
+    await this.ready
+    const record = this.domain?.table('defs').get(name)
+    return record ? record.versions[String(record.latestVersion)] : undefined
+  }
+
+  /**
+   * 启动一次运行。
+   *
+   * P1 是同步推进：方法在 run 抵达终态或暂停后才返回。P3 接入 `ctx.jobs` 之后，
+   * 默认行为会变成异步（返回 runId，由后台推进），届时 `StartOptions` 会增加 `wait`。
+   */
+  async start(name: string, options: StartOptions = {}): Promise<RunView> {
+    const engine = await this.readyEngine()
+    const definition = await this.getDefinition(name)
+    if (!definition) {
+      throw new WorkflowError('E_DEF_NOT_FOUND', `no workflow definition named "${name}"`)
     }
 
+    this.assertParams(definition, options.params ?? {})
+
+    const run = await engine.createRun(definition, options.params ?? {}, {
+      ...(options.ownerSessionId ? { ownerSessionId: options.ownerSessionId } : {}),
+    })
+
+    const controller = new AbortController()
+    if (options.signal) {
+      const reason = new WorkflowError('E_CANCELLED', 'run cancelled by caller')
+      if (options.signal.aborted) controller.abort(reason)
+      else options.signal.addEventListener('abort', () => controller.abort(reason), { once: true })
+    }
+    this.controllers.set(run.runId, controller)
+
+    try {
+      const finished = await engine.advance(run.runId, controller.signal, options.agent)
+      this.emitRunEnd(finished.runId, finished.name, finished.status)
+      return engine.toView(finished)
+    } finally {
+      this.controllers.delete(run.runId)
+    }
   }
 
-  /** 示例方法：供 inject 了 'workflow' 的其他插件调用。 */
-  hello(name: string) {
-    return `workflow says: hello, ${name}!`
+  /** 读取运行状态。同步返回，因为 KvTable.get 是内存读。 */
+  async status(runId: string): Promise<RunView> {
+    const engine = await this.readyEngine()
+    const run = (await this.domain)!.table('runs').get(runId)
+    if (!run) throw new WorkflowError('E_RUN_NOT_FOUND', `run ${runId} does not exist`)
+    return engine.toView(run)
+  }
+
+  /** 列出最近的运行，按创建时间倒序。 */
+  async listRuns(limit = 20): Promise<RunView[]> {
+    const engine = await this.readyEngine()
+    const runs = (await this.domain)!.table('runs')
+    const all = [...runs.entries()].map(([, run]) => run)
+    all.sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+    return all.slice(0, Math.max(1, limit)).map((run) => engine.toView(run))
+  }
+
+  /**
+   * 恢复一条未结束的 run。支持两种入口状态：
+   *
+   * - `awaiting_input`：`answer` 作为该 human 步骤的输出落盘，然后继续推进；
+   * - `interrupted`：进程重启导致的中断。从 `cursor` 继续；若被打断的那一步
+   *   当时正处于 `running`，它的副作用可能已经发生过，返回值会带 `warning`
+   *   把这份不确定性交给调用方，而不是假装没事。
+   */
+  async resume(runId: string, answer?: JsonValue, signal?: AbortSignal, agent?: unknown): Promise<RunView> {
+    const engine = await this.readyEngine()
+    const runs = (await this.domain)!.table('runs')
+
+    const run = runs.get(runId)
+    if (!run) throw new WorkflowError('E_RUN_NOT_FOUND', `run ${runId} does not exist`)
+    if (isTerminal(run.status)) {
+      throw new WorkflowError('E_ILLEGAL_TRANSITION', `run ${runId} is already ${run.status}`)
+    }
+    if (run.status !== 'awaiting_input' && run.status !== 'interrupted') {
+      throw new WorkflowError(
+        'E_ILLEGAL_TRANSITION',
+        `run ${runId} is ${run.status}; only awaiting_input and interrupted runs can be resumed`,
+      )
+    }
+
+    const resumedFrom = run.status
+    const replayingStep = run.order[run.cursor]
+    const wasMidStep = replayingStep !== undefined && run.steps[replayingStep]?.status === 'running'
+
+    await runs.update(runId, (current) => {
+      const at = new Date().toISOString()
+
+      if (current.status === 'awaiting_input') {
+        const stepId = current.pending?.stepId
+        // 并发 resume：另一个调用方已经把它带走了，原样返回即可
+        if (!stepId) return current
+        const state = current.steps[stepId] ?? { status: 'pending' as const, attempts: 1 }
+        return {
+          ...current,
+          status: 'running',
+          seq: current.seq + 1,
+          cursor: current.cursor + 1,
+          updatedAt: at,
+          pending: undefined,
+          steps: {
+            ...current.steps,
+            [stepId]: { ...state, status: 'done', finishedAt: at, output: answer ?? null },
+          },
+        }
+      }
+
+      if (current.status !== 'interrupted') return current
+      return {
+        ...current,
+        status: 'running',
+        seq: current.seq + 1,
+        updatedAt: at,
+        // 清掉中断标记，但保留 cursor 与 steps —— 已完成的部分绝不重跑
+        error: undefined,
+        finishedAt: undefined,
+      }
+    })
+
+    const controller = new AbortController()
+    if (signal) {
+      const reason = new WorkflowError('E_CANCELLED', 'run cancelled by caller')
+      if (signal.aborted) controller.abort(reason)
+      else signal.addEventListener('abort', () => controller.abort(reason), { once: true })
+    }
+    this.controllers.set(runId, controller)
+    try {
+      const finished = await engine.advance(runId, controller.signal, agent)
+      this.emitRunEnd(finished.runId, finished.name, finished.status)
+      const view = engine.toView(finished)
+      return wasMidStep && resumedFrom === 'interrupted'
+        ? {
+            ...view,
+            warning: `step "${replayingStep}" was running when the process stopped; it was replayed and may have produced duplicate side effects`,
+          }
+        : view
+    } finally {
+      this.controllers.delete(runId)
+    }
+  }
+
+  /** 取消一条运行。同步阶段的取消通过 AbortSignal 传导。 */
+  async cancel(runId: string, reason = 'cancelled by caller'): Promise<RunView> {
+    const engine = await this.readyEngine()
+    this.controllers.get(runId)?.abort(reason)
+
+    const runs = (await this.domain)!.table('runs')
+    const run = runs.get(runId)
+    if (!run) throw new WorkflowError('E_RUN_NOT_FOUND', `run ${runId} does not exist`)
+    if (isTerminal(run.status)) return engine.toView(run)
+
+    const at = new Date().toISOString()
+    const updated = await runs.update(runId, (current) => ({
+      ...current,
+      status: 'cancelled' as const,
+      seq: current.seq + 1,
+      updatedAt: at,
+      finishedAt: at,
+      error: { code: 'E_CANCELLED', message: reason },
+    }))
+    this.emitRunEnd(updated.runId, updated.name, updated.status)
+    return engine.toView(updated)
+  }
+
+  /**
+   * 执行一个 `kind: 'tool'` 的步骤。
+   *
+   * 输入约定：`input: { tool: '<工具名>', arguments?: {...} }`。
+   *
+   * 输出投影（P2b 的决定）：优先取工具结果的 `value`——它是满足该工具
+   * `output.schema` 的**规范 JSON 值**，正是后续步骤要消费的东西；其次取 `meta`
+   * （工具声明的可重放展示投影）；最后才回退到把 `content` 里的文本块拼起来。
+   * 也就是说「结构化优先，文本兜底」，而不是反过来。
+   */
+  private async runToolStep(exec: StepExecution): Promise<JsonValue> {
+    // 先校验定义，再检查环境：定义本身写错了不该被「环境缺服务」掩盖。
+    const input = exec.step.input as { tool?: unknown; arguments?: unknown } | null
+    const toolName = typeof input?.tool === 'string' && input.tool.length > 0 ? input.tool : undefined
+    if (toolName === undefined) {
+      throw new WorkflowError(
+        'E_DEF_INVALID',
+        `step "${exec.step.id}" of kind "tool" needs input.tool naming the tool to call`,
+      )
+    }
+
+    // 关键：优先用**调用方 Agent 自己作用域里的** tools 服务。
+    //
+    // `bash` / `read` 这类能力注册在 Agent 的作用域里，根上下文的 tools 注册表看不到它们
+    // （实测：从根分发会把已存在的工具报成 `unknown tool "bash"`）。Agent 通过
+    // `agent.scope.ctx` 暴露其作用域上下文，这就是 agent-loop 自己分发工具时用的那个。
+    const scopedTools = (
+      exec.agent as { scope?: { ctx?: { tools?: ToolsLike } } } | undefined
+    )?.scope?.ctx?.tools
+    const tools = scopedTools ?? this.ctx.get('tools')
+    if (!tools) {
+      throw new WorkflowError(
+        'E_DEPENDENCY_MISSING',
+        'step kind "tool" needs the tools service, which is not mounted in this context',
+      )
+    }
+
+    const batch = await tools.execute({
+      calls: [
+        {
+          type: 'tool-call',
+          // 用幂等键派生 call id：重放同一步时下游看到的是同一个 id，便于关联与去重
+          id: `awf-${exec.idempotencyKey}`.slice(0, 120) as never,
+          name: toolName,
+          arguments: JSON.stringify(input?.arguments ?? {}),
+        },
+      ],
+      signal: exec.signal,
+      // 带上调用方 agent：`bash` / `read` 之类的工具注册在 Agent 作用域上，
+      // 根作用域分发会得到 "unknown tool"。
+      ...(exec.agent !== undefined ? { agent: exec.agent as never } : {}),
+    })
+
+    const first = batch.results[0]
+    if (!first) {
+      throw new WorkflowError('E_STEP_FAILED', `tool "${toolName}" returned no result`)
+    }
+
+    const result = first.result
+    if (result.isError) {
+      const reason = textOf(result.content)
+      throw new WorkflowError(
+        'E_STEP_TOOL_FAILED',
+        `tool "${toolName}" failed: ${reason || result.error?.message || 'unknown error'}` +
+          (exec.agent === undefined
+            ? '（本次运行没有 Agent 上下文：`bash`/`read` 等工具注册在 Agent 作用域，只有从工具调用发起的运行才能访问）'
+            : ''),
+      )
+    }
+
+    // 结构化优先、文本兜底：value 是满足该工具 output.schema 的规范值，
+    // meta 是工具声明的可重放投影，最后才把 content 的文本块拼起来。
+    if (result.value !== undefined) return result.value
+    if (result.meta !== undefined) return result.meta
+    return textOf(result.content)
+  }
+
+  /**
+   * 执行一个 `kind: 'llm'` 的步骤。
+   *
+   * 输入约定：
+   *   `input: { prompt: string, system?: string, provider?: string, model?: string,
+   *            temperature?: number, maxTokens?: number }`
+   *
+   * provider / model 的解析顺序是「步骤 input → 插件配置 llmProvider/llmModel」，
+   * 两处都没有就报错而不是猜一个默认模型——猜错会静默产生错误的输出和费用。
+   *
+   * 输出是该次生成的**纯文本**（拼接所有 text-delta）。推理块不计入。
+   */
+  private async runLlmStep(exec: StepExecution): Promise<JsonValue> {
+    const input = exec.step.input as {
+      prompt?: unknown
+      system?: unknown
+      provider?: unknown
+      model?: unknown
+      temperature?: unknown
+      maxTokens?: unknown
+    } | null
+
+    const prompt = typeof input?.prompt === 'string' ? input.prompt : undefined
+    if (prompt === undefined || prompt.length === 0) {
+      throw new WorkflowError(
+        'E_DEF_INVALID',
+        `step "${exec.step.id}" of kind "llm" needs input.prompt (a non-empty string)`,
+      )
+    }
+
+    const pick = (value: unknown, fallback: string): string =>
+      typeof value === 'string' && value.length > 0 ? value : fallback
+
+    const provider = pick(input?.provider, this.config.llmProvider)
+    const model = pick(input?.model, this.config.llmModel)
+    if (provider === '' || model === '') {
+      throw new WorkflowError(
+        'E_DEF_INVALID',
+        `step "${exec.step.id}" has no model route: set input.provider/input.model, ` +
+          'or configure llmProvider/llmModel on the agent-workflow plugin',
+      )
+    }
+
+    const llm = this.ctx.get('llm')
+    if (!llm) {
+      throw new WorkflowError(
+        'E_DEPENDENCY_MISSING',
+        'step kind "llm" needs the llm service, which is not mounted in this context',
+      )
+    }
+
+    let text = ''
+    const stream = llm.stream({
+      provider,
+      model,
+      messages: [{ role: 'user', content: [{ type: 'text', text: prompt }] }],
+      ...(typeof input?.system === 'string' ? { system: input.system } : {}),
+      ...(typeof input?.temperature === 'number' ? { temperature: input.temperature } : {}),
+      ...(typeof input?.maxTokens === 'number' ? { maxTokens: input.maxTokens } : {}),
+      signal: exec.signal,
+    })
+
+    for await (const chunk of stream) {
+      if (chunk.type === 'text-delta') text += chunk.text
+    }
+    return text
+  }
+
+  private assertParams(definition: DefinitionVersion, params: Record<string, JsonValue>): void {
+    for (const [key, spec] of Object.entries(definition.params)) {
+      if (spec.required && params[key] === undefined) {
+        throw new WorkflowError('E_DEF_INVALID', `missing required parameter "${key}"`)
+      }
+    }
+    // 拼接点：未来可在此做类型比对；P1 只查必需项
+  }
+
+  private emitRunEnd(runId: string, name: string, status: RunStatus): void {
+    try {
+      this.ctx.emit('agentWorkflow/run-end', { runId, name, status })
+    } catch {
+      // 观测事件不得影响主流程
+    }
   }
 }
 
-// 插件展示名，用于日志/诊断，可选。
+/** 插件展示名。 */
 export const name = 'agent-workflow'
 
-/**
- * 插件入口函数。
- *
- * Loader 加载本模块时会调用 apply(ctx)，插件在这里把自己贡献的所有东西注册到 ctx 上。
- * 这里我们把 AgentWorkflow 服务挂载到当前上下文，从而让 ctx.workflow 可用。
- */
-export function apply(ctx: Context) {
-  ctx.plugin(AgentWorkflow)
-  console.log('[workflow] plugin applied')
+/** 插件入口：把服务挂到当前上下文。 */
+export function apply(ctx: Context, config: Config) {
+  ctx.plugin(AgentWorkflow, config)
 }
 
-// 默认导出保留为服务类，方便其他场景直接以“类形态插件”加载本模块。
 export default AgentWorkflow
