@@ -253,10 +253,17 @@ export function createWorkflowTools(service: AgentWorkflow): ToolDefinition[] {
       '让一次未结束的运行继续。两种场景：' +
       '1) 运行暂停在 human 步骤（status=awaiting_input）时，把 answer 作为该步骤的输入；' +
       '2) 运行因进程重启而中断（status=interrupted）时，从断点继续（answer 可省略）。' +
+      '**默认为后台推进**：立刻返回，运行在宿主 job 里继续，用 workflow_status 查看；传 `wait: true` 则阻塞到再次结束或暂停。' +
       '若被中断的步骤当时正在执行，返回值会带 warning，提示它可能已产生重复副作用。',
     parameters: {
       runId: { type: 'string', required: true },
       answer: { type: 'json', description: 'human 步骤需要的输入；恢复中断运行时通常不需要' },
+      wait: {
+        type: 'boolean',
+        description:
+          'true 表示阻塞到运行再次结束或暂停；默认 false，立刻返回由后台推进。' +
+          '与 workflow_start 的 wait 语义一致。',
+      },
     },
     output: {
       schema: {
@@ -281,7 +288,13 @@ export function createWorkflowTools(service: AgentWorkflow): ToolDefinition[] {
     },
     isConcurrencySafe: () => false,
     async execute(args, exec) {
-      const view = await service.resume(args.runId, args.answer, exec.signal, exec.agent)
+      const agentId = (exec.agent as { id?: unknown } | undefined)?.id
+      const view = await service.resume(args.runId, args.answer, {
+        signal: exec.signal,
+        agent: exec.agent,
+        ...(typeof agentId === 'string' ? { agentId } : {}),
+        ...(args.wait === undefined ? {} : { wait: args.wait }),
+      })
       return runViewValue(view)
     },
   })

@@ -101,7 +101,7 @@ pending ──▶ running ──▶ completed
 | `workflow_define` | 定义或更新工作流（同名递增版本） |
 | `workflow_start` | 启动一次运行（默认后台推进，`wait: true` 则阻塞到终态或暂停） |
 | `workflow_status` | 读运行状态（有界输出：当前步 + 进度 + 错误） |
-| `workflow_resume` | 恢复 `awaiting_input` 或 `interrupted` 的运行 |
+| `workflow_resume` | 恢复 `awaiting_input` 或 `interrupted` 的运行（默认后台推进，`wait: true` 阻塞） |
 | `workflow_cancel` | 取消未结束的运行 |
 | `workflow_list` | 列出定义与最近的运行 |
 
@@ -229,7 +229,6 @@ npm run reload     # 改完源码后让运行中的 DSH 重新加载本插件（
 - **归属判定依赖心跳，不依赖 job 注册表**：`ctx.jobs` 是进程内的，看不到别的进程，所以运行靠自带租约
   （`owner.pid/host/instance/heartbeatAt`）判断死活。跨主机共享同一存储时只能信任心跳，
   无法真正探活远端进程。
-- **`workflow_resume` 仍是同步的**：提交答案后它会阻塞到运行再次结束或暂停。剩余步骤很长时体验和 1.x 的 `start` 一样。`start` 已经后台化，`resume` 尚未。
 - **单步输出无上限**：大输出会让 run 记录变大。截断策略待定。
 
 ---

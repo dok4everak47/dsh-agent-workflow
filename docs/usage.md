@@ -109,7 +109,7 @@ npm run reload        # 在本仓库里执行
 
 - **一次性任务**：定义的成本收不回来，直接说更快
 - **探索性任务**：「帮我查一下这个 bug」路径不固定，用不上
-- 长流程现在没问题了：`workflow_start` 默认后台推进，跑完再查 `workflow_status`。但**想当场看结果**就得传 `wait: true`，那时它仍然会占着工具调用
+- 长流程现在没问题了：`workflow_start` 和 `workflow_resume` 都默认后台推进，跑完再查 `workflow_status`。**想当场看结果**就传 `wait: true`，那时它仍然会占着工具调用
 
 ---
 

@@ -360,26 +360,9 @@ export class AgentWorkflow extends Service {
       owner: this.lease(),
     })
 
-    const controller = new AbortController()
-    if (options.signal) {
-      const reason = new WorkflowError('E_CANCELLED', 'run cancelled by caller')
-      if (options.signal.aborted) controller.abort(reason)
-      else options.signal.addEventListener('abort', () => controller.abort(reason), { once: true })
-    }
+    const controller = this.controllerFor(options.signal)
     this.controllers.set(run.runId, controller)
-
-    // 默认走后台：交给 ctx.jobs 推进，立刻返回 runId。
-    // `wait: true` 保留旧的同步语义；没有 jobs 服务的精简组合也只能同步跑。
-    if (options.wait !== true && this.startJob(run.runId, run.name, controller, options)) {
-      return engine.toView(run)
-    }
-
-    try {
-      const finished = await this.advanceRun(run.runId, controller.signal, options.agent)
-      return engine.toView(finished)
-    } finally {
-      this.controllers.delete(run.runId)
-    }
+    return this.launch(run.runId, run.name, controller, options)
   }
 
   /**
@@ -437,6 +420,37 @@ export class AgentWorkflow extends Service {
     }
   }
 
+  /** 把调用方的取消信号桥接成内部控制器。 */
+  private controllerFor(signal?: AbortSignal): AbortController {
+    const controller = new AbortController()
+    if (!signal) return controller
+    const reason = new WorkflowError('E_CANCELLED', 'run cancelled by caller')
+    if (signal.aborted) controller.abort(reason)
+    else signal.addEventListener('abort', () => controller.abort(reason), { once: true })
+    return controller
+  }
+
+  /**
+   * 起跑：默认交给 `ctx.jobs` 后台推进并立刻返回当前视图；`wait: true` 或没有
+   * job 服务时同步跑到终态。`start` 与 `resume` 共用这条路径，语义不会分叉。
+   */
+  private async launch(
+    runId: string,
+    runName: string,
+    controller: AbortController,
+    options: StartOptions,
+  ): Promise<RunView> {
+    const engine = await this.readyEngine()
+
+    if (options.wait !== true && this.startJob(runId, runName, controller, options)) {
+      const current = (await this.domain)?.table('runs').get(runId)
+      if (current) return engine.toView(current)
+    }
+
+    const finished = await this.advanceRun(runId, controller.signal, options.agent)
+    return engine.toView(finished)
+  }
+
   /** 推进到终态或暂停，并统一清理控制器、发出 run-end。 */
   private async advanceRun(runId: string, signal: AbortSignal, agent?: unknown) {
     const engine = await this.readyEngine()
@@ -474,7 +488,7 @@ export class AgentWorkflow extends Service {
    *   当时正处于 `running`，它的副作用可能已经发生过，返回值会带 `warning`
    *   把这份不确定性交给调用方，而不是假装没事。
    */
-  async resume(runId: string, answer?: JsonValue, signal?: AbortSignal, agent?: unknown): Promise<RunView> {
+  async resume(runId: string, answer?: JsonValue, options: StartOptions = {}): Promise<RunView> {
     const engine = await this.readyEngine()
     const runs = (await this.domain)!.table('runs')
 
@@ -531,26 +545,15 @@ export class AgentWorkflow extends Service {
       }
     })
 
-    const controller = new AbortController()
-    if (signal) {
-      const reason = new WorkflowError('E_CANCELLED', 'run cancelled by caller')
-      if (signal.aborted) controller.abort(reason)
-      else signal.addEventListener('abort', () => controller.abort(reason), { once: true })
-    }
+    const controller = this.controllerFor(options.signal)
     this.controllers.set(runId, controller)
-    try {
-      const finished = await engine.advance(runId, controller.signal, agent)
-      this.emitRunEnd(finished.runId, finished.name, finished.status)
-      const view = engine.toView(finished)
-      return wasMidStep && resumedFrom === 'interrupted'
-        ? {
-            ...view,
-            warning: `step "${replayingStep}" was running when the process stopped; it was replayed and may have produced duplicate side effects`,
-          }
-        : view
-    } finally {
-      this.controllers.delete(runId)
-    }
+    const view = await this.launch(runId, run.name, controller, options)
+    return wasMidStep && resumedFrom === 'interrupted'
+      ? {
+          ...view,
+          warning: `step "${replayingStep}" was running when the process stopped; it was replayed and may have produced duplicate side effects`,
+        }
+      : view
   }
 
   /** 取消一条运行。同步阶段的取消通过 AbortSignal 传导。 */

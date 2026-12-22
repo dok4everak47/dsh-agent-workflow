@@ -409,6 +409,13 @@ export class WorkflowEngine {
     let onAbort: (() => void) | undefined
     const aborted = new Promise<never>((_, reject) => {
       onAbort = () => reject(toWorkflowError(controller.signal.reason, 'E_STEP_CANCELLED', `step ${step.id} aborted`))
+      // 已经中止的信号不会再触发一次 abort 事件：直接拒绝。
+      // 漏了这个判断，抢在步骤真正开始前到来的取消会让 Promise.race 一直挂着，
+      // 运行卡在 running、job 卡在 stopping（实测复现过）。
+      if (controller.signal.aborted) {
+        onAbort()
+        return
+      }
       controller.signal.addEventListener('abort', onAbort, { once: true })
     })
 
