@@ -1,5 +1,18 @@
 # Changelog
 
+## 3.1.0
+
+### 新增
+
+- **单步输出上限**（`maxStepOutputBytes`，默认 64 KiB，`0` 关闭）。超出时该步
+  `output` 变成截断后的字符串（末尾带 `…[truncated: N bytes omitted]`），并在
+  `StepState` 上标 `truncated: true`。
+
+  没有上限时，一个 `bash` 步骤吐几十 MB 就会把 run 记录撑爆，而整条记录每次状态迁移
+  都要重写一遍。存储域 2 → 3（`compatibleVersions: [1, 2]`）：v1/v2 记录只是缺
+  `truncated` 字段，当前 schema 里是可选，无需迁移。
+
+
 ## 3.0.0
 
 ### 破坏性变更

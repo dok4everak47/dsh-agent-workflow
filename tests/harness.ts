@@ -93,6 +93,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
     heartbeatMs: 10_000,
     ownerTimeoutMs: 45_000,
     runRetentionDays: 30,
+    maxStepOutputBytes: 65_536,
     ...options.config,
   })
 

@@ -684,7 +684,9 @@ tests/
 
 ## 18. 存储容量与清理
 
-- 一个 run 记录的大小与步骤数线性相关；64 步 × 每步 output 的 JSON，需要给 output 设上限（建议单步 output ≤ 64 KiB，超出截断并在 `StepState` 标记 `truncated`）。
+- 一个 run 记录的大小与步骤数线性相关。单步输出上限已实现：`maxStepOutputBytes`
+  （默认 64 KiB，`0` 关闭），超出时 `output` 变成截断后的字符串并在 `StepState`
+  标记 `truncated: true`——保结构就没法截断，截断必然改变类型，这里选择保留「可读且诚实」。
 - 清理策略（已实现）：`runRetentionDays`（默认 30，`0` 关闭），在 `ready()` 后跑一次被动 GC，
   删除已终态且超过保留期的 run。非终态不删——还有恢复的可能。
 - 不做自动压缩；`per-record` 布局天然让删除是单文件删除。

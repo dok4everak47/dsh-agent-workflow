@@ -44,6 +44,9 @@ dsh plugin --profile <profile> add /path/to/dsh-agent-workflow
 | **运行 (run)** | 定义的一次执行实例。**固定**所用定义的版本，所以改定义不会影响在飞的运行 |
 | **步骤 (step)** | 有 `id`、`kind`、`dependsOn`、`input`、`retry`、`timeoutMs` |
 
+单步输出超过 `maxStepOutputBytes` 时会被截断成字符串并标记 `truncated`——下游步骤
+拿到的是截断后的值。
+
 执行顺序由 `dependsOn` 算出的**拓扑序**决定，与书写顺序无关。定义里出现环、重复 id 或未知依赖，会在写入存储**之前**被拒。
 
 ### 运行状态
@@ -124,6 +127,7 @@ pending ──▶ running ──▶ completed
     heartbeatMs: 10000          # 活跃运行的心跳间隔
     ownerTimeoutMs: 45000       # 心跳超时就认为持有者已死
     runRetentionDays: 30        # 终态运行保留天数，0 表示不清理
+    maxStepOutputBytes: 65536   # 单步输出上限（字节），超出截断，0 表示不限制
 ```
 
 ---
@@ -229,7 +233,6 @@ npm run reload     # 改完源码后让运行中的 DSH 重新加载本插件（
 - **归属判定依赖心跳，不依赖 job 注册表**：`ctx.jobs` 是进程内的，看不到别的进程，所以运行靠自带租约
   （`owner.pid/host/instance/heartbeatAt`）判断死活。跨主机共享同一存储时只能信任心跳，
   无法真正探活远端进程。
-- **单步输出无上限**：大输出会让 run 记录变大。截断策略待定。
 
 ---
 

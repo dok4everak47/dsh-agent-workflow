@@ -69,6 +69,8 @@ export interface EngineOptions {
   readonly executors: Map<string, StepExecutor>
   /** 单步默认超时，可被 StepSpec.timeoutMs 覆盖。 */
   readonly stepTimeoutMs: number
+  /** 单步输出上限（UTF-8 字节）。超出则截断成字符串并标记 `truncated`。`0` 关闭。 */
+  readonly maxStepOutputBytes?: number
   /** 注入时钟，便于测试断言，也避免直接依赖全局 Date。 */
   readonly now?: () => Date
   /**
@@ -106,6 +108,7 @@ export class WorkflowEngine {
   private readonly runs: EngineOptions['runs']
   private readonly executors: EngineOptions['executors']
   private readonly stepTimeoutMs: number
+  private readonly maxStepOutputBytes: number
   private readonly now: () => Date
   private readonly wrapStep: EngineOptions['wrapStep']
   private readonly isOwnerAlive: (owner: RunOwner) => boolean
@@ -115,6 +118,7 @@ export class WorkflowEngine {
     this.runs = options.runs
     this.executors = options.executors
     this.stepTimeoutMs = options.stepTimeoutMs
+    this.maxStepOutputBytes = options.maxStepOutputBytes ?? 65_536
     this.now = options.now ?? (() => new Date())
     this.wrapStep = options.wrapStep
     this.isOwnerAlive = options.isOwnerAlive ?? (() => false)
@@ -299,6 +303,7 @@ export class WorkflowEngine {
       }
 
       // ── 3. 结果落盘 + 指针前移（同一个 update ⇒ 原子）───────────
+      const capped = capOutput(output, this.maxStepOutputBytes)
       await this.runs.update(runId, (current) => {
         const state = current.steps[step.id]
         return {
@@ -312,7 +317,8 @@ export class WorkflowEngine {
               ...(state ?? { attempts: attempt }),
               status: 'done',
               finishedAt: this.timestamp(),
-              output,
+              output: capped.value,
+              ...(capped.truncated ? { truncated: true } : {}),
             },
           },
         }
@@ -590,6 +596,32 @@ export class WorkflowEngine {
       ...(run.pending ? { question: run.pending.question } : {}),
     }
   }
+}
+
+/**
+ * 把一步的输出压到上限以内。
+ *
+ * 超过上限时**不再是原来的 JSON 值**，而是截断后的字符串（末尾带标记）：
+ * 保结构就要保留整个值，那就没截断；截断必然改变类型，这里选择保留「可读且诚实」。
+ * 下游插值拿到的是截断后的字符串——`StepState.truncated` 让调用方知道这件事。
+ */
+function capOutput(value: JsonValue, limit: number): { value: JsonValue; truncated: boolean } {
+  if (!Number.isFinite(limit) || limit <= 0) return { value, truncated: false }
+
+  const json = JSON.stringify(value) ?? 'null'
+  const bytes = Buffer.byteLength(json, 'utf8')
+  if (bytes <= limit) return { value, truncated: false }
+
+  let lo = 0
+  let hi = json.length
+  while (lo < hi) {
+    const mid = Math.ceil((lo + hi) / 2)
+    if (Buffer.byteLength(json.slice(0, mid), 'utf8') <= limit) lo = mid
+    else hi = mid - 1
+  }
+  const head = json.slice(0, lo)
+  const dropped = bytes - Buffer.byteLength(head, 'utf8')
+  return { value: `${head}…[truncated: ${dropped} bytes omitted]`, truncated: true }
 }
 
 /** 收集已完成步骤的输出，供插值使用。 */

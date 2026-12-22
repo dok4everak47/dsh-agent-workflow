@@ -119,6 +119,8 @@ export interface Config {
   ownerTimeoutMs: number
   /** 终态运行的保留天数；`0` 关闭清理。 */
   runRetentionDays: number
+  /** 单步输出上限（UTF-8 字节）；超出截断并标记。`0` 关闭。 */
+  maxStepOutputBytes: number
 }
 
 export const ConfigSchema: Schema<Config> = Schema.object({
@@ -130,6 +132,7 @@ export const ConfigSchema: Schema<Config> = Schema.object({
   heartbeatMs: Schema.number().step(1).min(1_000).max(600_000).default(10_000),
   ownerTimeoutMs: Schema.number().step(1).min(2_000).max(3_600_000).default(45_000),
   runRetentionDays: Schema.number().step(1).min(0).max(3_650).default(30),
+  maxStepOutputBytes: Schema.number().step(1).min(0).max(16 * 1024 * 1024).default(65_536),
 })
 
 export interface DefineInput {
@@ -216,6 +219,7 @@ export class AgentWorkflow extends Service {
       runs: domain.table('runs'),
       executors: new Map<string, StepExecutor>(),
       stepTimeoutMs: this.config.stepTimeoutMs,
+      maxStepOutputBytes: this.config.maxStepOutputBytes,
       isOwnerAlive: (owner) => this.isOwnerAlive(owner),
       wrapStep: (input, next) => this.ctx.waterfall('agentWorkflow/step', input, next),
     })

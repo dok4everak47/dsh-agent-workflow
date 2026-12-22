@@ -93,6 +93,11 @@ export const StepStateSchema = z.object({
   startedAt: z.iso.datetime().optional(),
   finishedAt: z.iso.datetime().optional(),
   output: z.json().optional(),
+  /**
+   * 该步输出超出上限、已被截断。此时 `output` 是截断后的字符串，
+   * 而不是原始 JSON 值——下游插值拿到的也是它。
+   */
+  truncated: z.boolean().optional(),
   error: z.object({ code: z.string(), message: z.string() }).optional(),
 })
 
@@ -155,11 +160,11 @@ export const DOMAIN_NAME = 'agent_workflow'
  */
 export const agentWorkflowDomain = defineDomain({
   name: DOMAIN_NAME,
-  version: 2,
-  // v1 的记录只是缺少 owner 字段，当前 schema 里它是 optional，所以能直接读。
-  // 按 DSH 的约定：加了可选字段时 bump 版本 + 声明兼容，而不是原地改 version
+  version: 3,
+  // 每次加的都是可选字段（v1 缺 owner、v2 缺 truncated），当前 schema 都能直接读。
+  // 按 DSH 的约定：加可选字段时 bump 版本 + 声明兼容，而不是原地改 version
   // ——后者会让已有数据读不出来。
-  compatibleVersions: [1],
+  compatibleVersions: [1, 2],
   layout: 'per-record',
   tables: {
     // domainTable 的键类型没有默认值，必须显式给出（同 schedule 包的写法）。
