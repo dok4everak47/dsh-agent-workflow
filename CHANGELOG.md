@@ -1,5 +1,17 @@
 # Changelog
 
+## 2.0.1
+
+### 修复
+
+- **暂停在人工步骤的运行不再被记成 job 失败**。`workflow_start` 的后台 job 结局
+  之前只把 `completed` 映射为 `completed`，`awaiting_input` 会落进 `failed` 分支——
+  于是宿主发出的完成通知写成「status: failed, awaiting_input」，看起来像出错了。
+
+  人工关卡是「这一轮活干完了」，不是失败。现在 `awaiting_input` 归为 `completed`
+  （detail 仍写着 `awaiting_input`），真正的失败才记 `failed`。
+
+
 ## 2.0.0
 
 ### 破坏性变更

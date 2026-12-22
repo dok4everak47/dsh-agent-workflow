@@ -5,7 +5,7 @@
 
 仓库：`git@github.com:dok4everak47/dsh-agent-workflow.git`
 产品：DeepSeek Harness 的**可持久、可恢复**命名工作流引擎（DSH bundle）
-当前版本：`2.0.0` · 测试：55 个 · 默认分支：`main`
+当前版本：`2.0.1` · 测试：56 个 · 默认分支：`main`
 
 ---
 
@@ -126,7 +126,7 @@ git push origin main --follow-tags
 ```bash
 npm run link:dsh      # 首次或宿主升级后必须跑；否则解析不到 @deepseek-ai/*
 npm run typecheck
-npm test              # 55 个用例，含装配/恢复/所有权/后台推进/GC/热替换/bundle 校验
+npm test              # 56 个用例，含装配/恢复/所有权/后台推进/GC/热替换/bundle 校验
 ```
 
 **四条硬要求**（缺一不可）：
@@ -234,7 +234,7 @@ npm test              # 55 个用例，含装配/恢复/所有权/后台推进/G
 
 ```bash
 npm run link:dsh      # 把宿主 DSH 的运行时依赖软链进来（首次/宿主升级后）
-npm test              # 55 个装配测试
+npm test              # 56 个装配测试
 npm run typecheck
 npm run reload        # 改完源码让运行中的 DSH 重新加载（不重启）
 

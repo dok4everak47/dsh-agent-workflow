@@ -141,3 +141,33 @@ test('没有 ctx.jobs 时退回同步推进，而不是返回一个没人推的 
     await rm(root, { recursive: true, force: true })
   }
 })
+
+test('暂停在人工步骤的运行，job 结局是 completed 而不是 failed', async () => {
+  const { ctx, workflow, root } = await createHarness({ jobs: true })
+  try {
+    await workflow.define({
+      name: 'bg-pause',
+      description: '跑到人工关卡就停',
+      steps: [{ id: 'ask', kind: 'human', input: { question: '继续吗？' } }],
+    })
+
+    const started = await workflow.start('bg-pause')
+    const paused = await until(workflow, started.runId, (view) => view.status === 'awaiting_input')
+
+    // job 的终态由 done 的 JobOutcome 决定；人工暂停不该被记成失败
+    const job = jobsOf(ctx).list().find((entry) => entry.kind === 'workflow')
+    assert.ok(job, '应当存在对应的 job')
+    const deadline = Date.now() + 3_000
+    let settled: JobViewLike | undefined
+    for (;;) {
+      settled = jobsOf(ctx).list().find((entry) => entry.id === job!.id)
+      if (!settled || settled.status !== 'running') break
+      if (Date.now() > deadline) throw new Error(`job 仍在 ${settled?.status}`)
+      await new Promise((resolve) => setTimeout(resolve, 5))
+    }
+    assert.equal(settled?.status, 'completed', '人工暂停不是失败')
+    assert.equal(paused.status, 'awaiting_input')
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})

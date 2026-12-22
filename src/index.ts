@@ -406,7 +406,14 @@ export class AgentWorkflow extends Service {
         run: () => {
           const done = this.advanceRun(runId, controller.signal, options.agent)
             .then((run) => ({
-              status: run.status === 'completed' ? ('completed' as const) : run.status === 'cancelled' ? ('killed' as const) : ('failed' as const),
+              // `awaiting_input` 不是失败：代理把活干到人工关卡就停手了，
+              // 属于「这一轮工作完成」。把它记成 failed 会让 job 通知误导调用方。
+              status:
+                run.status === 'completed' || run.status === 'awaiting_input'
+                  ? ('completed' as const)
+                  : run.status === 'cancelled'
+                    ? ('killed' as const)
+                    : ('failed' as const),
               detail: run.error ? `${run.error.code}: ${run.error.message}` : run.status,
             }))
             .catch((error: unknown) => ({
