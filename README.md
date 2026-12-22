@@ -83,6 +83,17 @@ pending ──▶ running ──▶ completed
              "provider": "pi", "model": "deepseek-chat", "temperature": 0.2 } }
 ```
 
+多轮对话用 `messages`（与 `prompt` 二选一）：
+
+```json
+{ "kind": "llm",
+  "input": { "messages": [
+    { "role": "user", "content": "什么是工作流？" },
+    { "role": "assistant", "content": "一种把多步操作固定下来的编排。" },
+    { "role": "user", "content": "那它和脚本有什么区别？" }
+  ] } }
+```
+
 `provider` / `model` 的解析顺序是**步骤 input → 插件配置 `llmProvider`/`llmModel`**。两处都没有会直接报错，而不是猜一个默认模型。
 
 输出是拼接所有 `text-delta` 的纯文本，`reasoning-delta` 不计入。

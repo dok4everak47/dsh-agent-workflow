@@ -1,5 +1,15 @@
 # Changelog
 
+## 3.2.0
+
+### 新增
+
+- **`llm` 步骤支持多轮消息**：`input.messages` 接受 `{ role: 'user' | 'assistant', content: string }`
+  数组，与 `input.prompt` 二选一（同时给会报 `E_DEF_INVALID`）。助手轮会补上 DSH 要求的
+  `id` 与 `source: { kind: 'model', provider, model }`；出现其它角色（如 `tool`）明确拒绝，
+  而不是悄悄丢掉。
+
+
 ## 3.1.0
 
 ### 新增

@@ -43,7 +43,7 @@ typecheck → test → 人工确认 → 模型汇总
 | kind | 做什么 | input 长什么样 |
 |---|---|---|
 | `tool` | 调任意已注册工具（`bash` / `read` / `write` / `grep` …） | `{ "tool": "bash", "arguments": { "command": "ls" } }` |
-| `llm` | 调模型 | `{ "prompt": "…", "system": "…", "temperature": 0.2 }` |
+| `llm` | 调模型 | `{ "prompt": "…" }` 或 `{ "messages": [{ "role": "user", "content": "…" }, …] }` |
 | `human` | 停下等人 | `{ "question": "…" }` |
 
 ### 步骤之间传数据

@@ -173,3 +173,88 @@ test('上下文里没有 llm 服务时报告依赖缺失', async () => {
     await rm(root, { recursive: true, force: true })
   }
 })
+
+test('input.messages 支持多轮：角色、内容与助手来源都被还原', async () => {
+  const { ctx, workflow, root } = await createHarness({
+    config: { llmProvider: 'pi', llmModel: 'deepseek-chat' },
+  })
+  try {
+    const captured = installFakeLlm(ctx)
+    await flush()
+
+    await workflow.define({
+      name: 'multi-turn',
+      description: '多轮对话',
+      steps: [
+        {
+          id: 'ask',
+          kind: 'llm',
+          input: {
+            messages: [
+              { role: 'user', content: '什么是工作流？' },
+              { role: 'assistant', content: '一种把多步操作固定下来的编排。' },
+              { role: 'user', content: '那它和脚本有什么区别？' },
+            ],
+          },
+        },
+      ],
+    })
+
+    const view = await workflow.start('multi-turn', { wait: true })
+    assert.equal(view.status, 'completed')
+
+    const messages = captured[0]!.messages as Array<{ role: string; content: unknown; source?: { provider?: string } }>
+    assert.equal(messages.length, 3)
+    assert.deepEqual(messages.map((m) => m.role), ['user', 'assistant', 'user'])
+    assert.deepEqual(messages[0]!.content, [{ type: 'text', text: '什么是工作流？' }])
+    assert.equal(messages[1]!.source?.provider, 'pi', '助手轮必须带来源')
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('prompt 与 messages 同时给会报错', async () => {
+  const { ctx, workflow, root } = await createHarness({
+    config: { llmProvider: 'pi', llmModel: 'm' },
+  })
+  try {
+    installFakeLlm(ctx)
+    await flush()
+    await workflow.define({
+      name: 'both-inputs',
+      description: '两个都给',
+      steps: [
+        { id: 'ask', kind: 'llm', input: { prompt: 'hi', messages: [{ role: 'user', content: 'hi' }] } },
+      ],
+    })
+    const view = await workflow.start('both-inputs', { wait: true })
+    assert.equal(view.status, 'failed')
+    assert.equal(view.error?.code, 'E_DEF_INVALID')
+    assert.match(view.error?.message ?? '', /both input\.prompt and input\.messages/)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('messages 里出现非法角色会被拒绝', async () => {
+  const { ctx, workflow, root } = await createHarness({
+    config: { llmProvider: 'pi', llmModel: 'm' },
+  })
+  try {
+    installFakeLlm(ctx)
+    await flush()
+    await workflow.define({
+      name: 'bad-role',
+      description: '非法角色',
+      steps: [
+        { id: 'ask', kind: 'llm', input: { messages: [{ role: 'tool', content: 'x' }] } },
+      ],
+    })
+    const view = await workflow.start('bad-role', { wait: true })
+    assert.equal(view.status, 'failed')
+    assert.equal(view.error?.code, 'E_DEF_INVALID')
+    assert.match(view.error?.message ?? '', /role must be "user" or "assistant"/)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})

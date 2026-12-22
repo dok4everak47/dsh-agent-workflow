@@ -67,6 +67,54 @@ declare module '@deepseek-ai/cordis' {
 /** 只取我们关心的那部分内容块形状，避免为了一个文本拼接去依赖完整的 ContentBlock 联合。 */
 type ContentBlockLike = { readonly type: string; readonly text?: string }
 
+/** `llm` 步骤里的一条对话消息。 */
+interface StepMessage {
+  role: 'user' | 'assistant'
+  content: string
+}
+
+/**
+ * 解析 `input.messages`。
+ *
+ * 只接受 `{ role: 'user' | 'assistant', content: string }`：DSH 的请求消息里
+ * 用户轮可以是匿名的（`RequestUserInput`），助手轮必须带 `id` 与 `source`
+ * （`provider`/`model`），这些由调用方在 `toRequestMessage` 里补齐。
+ * 出现别的角色（如 tool）时明确拒绝，而不是悄悄丢掉。
+ */
+function parseMessages(value: unknown): StepMessage[] | undefined {
+  if (value === undefined || value === null) return undefined
+  if (!Array.isArray(value) || value.length === 0) {
+    throw new WorkflowError('E_DEF_INVALID', 'input.messages must be a non-empty array')
+  }
+  return value.map((raw, index) => {
+    const entry = raw as { role?: unknown; content?: unknown }
+    const role = entry?.role
+    if (role !== 'user' && role !== 'assistant') {
+      throw new WorkflowError(
+        'E_DEF_INVALID',
+        `input.messages[${index}].role must be "user" or "assistant" (got ${JSON.stringify(role)})`,
+      )
+    }
+    if (typeof entry.content !== 'string') {
+      throw new WorkflowError('E_DEF_INVALID', `input.messages[${index}].content must be a string`)
+    }
+    return { role, content: entry.content }
+  })
+}
+
+/** 把一条步骤消息转成 DSH 的请求消息形态。 */
+function toRequestMessage(entry: StepMessage, provider: string, model: string) {
+  const content = [{ type: 'text' as const, text: entry.content }]
+  if (entry.role === 'user') return { role: 'user' as const, content }
+  return {
+    role: 'assistant' as const,
+    // 一次性请求里的助手轮没有持久身份，取一个随机 id 即可
+    id: randomUUID() as never,
+    content,
+    source: { kind: 'model' as const, provider, model },
+  }
+}
+
 /** 同主机上探活另一个 pid；`EPERM` 表示进程存在但无权限发信号。 */
 function pidAlive(pid: number): boolean {
   try {
@@ -682,11 +730,18 @@ export class AgentWorkflow extends Service {
       maxTokens?: unknown
     } | null
 
-    const prompt = typeof input?.prompt === 'string' ? input.prompt : undefined
-    if (prompt === undefined || prompt.length === 0) {
+    const prompt = typeof input?.prompt === 'string' && input.prompt.length > 0 ? input.prompt : undefined
+    const history = parseMessages((input as { messages?: unknown } | null)?.messages)
+    if (prompt !== undefined && history !== undefined) {
       throw new WorkflowError(
         'E_DEF_INVALID',
-        `step "${exec.step.id}" of kind "llm" needs input.prompt (a non-empty string)`,
+        `step "${exec.step.id}" of kind "llm" cannot take both input.prompt and input.messages`,
+      )
+    }
+    if (prompt === undefined && history === undefined) {
+      throw new WorkflowError(
+        'E_DEF_INVALID',
+        `step "${exec.step.id}" of kind "llm" needs input.prompt (a string) or input.messages (an array of { role, content })`,
       )
     }
 
@@ -715,7 +770,10 @@ export class AgentWorkflow extends Service {
     const stream = llm.stream({
       provider,
       model,
-      messages: [{ role: 'user', content: [{ type: 'text', text: prompt }] }],
+      // 单轮：一条用户消息。多轮：把历史按角色还原成 RequestMessage。
+      messages: history
+        ? history.map((entry) => toRequestMessage(entry, provider, model))
+        : [{ role: 'user', content: [{ type: 'text', text: prompt as string }] }],
       ...(typeof input?.system === 'string' ? { system: input.system } : {}),
       ...(typeof input?.temperature === 'number' ? { temperature: input.temperature } : {}),
       ...(typeof input?.maxTokens === 'number' ? { maxTokens: input.maxTokens } : {}),
