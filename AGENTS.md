@@ -180,15 +180,38 @@ npm test              # 66 个用例，含装配/恢复/所有权/后台推进/G
 
 （暂无。P1 的三条——后台推进、单步输出上限、llm 多轮——都已处理。）
 
-### P2 — 只在成本真的成问题时才做
+### P2 — 已测量，暂不做
 
-**① 6 个工具收敛成 1 个入口**
-- 现象：6 份 tool schema 每轮都占 prompt。
-- 前提：**先测**。用 `/context` 或等价手段量出 6 个工具实际占多少 token；不到几百 token 就别动。
-- 验收：单个 `workflow` 工具 + `action` 参数分派，参数校验精度不得下降（每个 action 的 required 字段仍要能报错）。
+**① 6 个工具收敛成 1 个入口** — ❌ 不做
 
-**② `deferLoading`**
-- 前提：确认 provider 支持 `ToolUpdate: 'addition-only'`（Anthropic `defer_loading` 语义）。当前 `magpie`/`openai-completions` 大概率不支持，**不要盲加**。
+实测（`createWorkflowTools` 编译后的 JSON Schema，2026-12-22）：
+
+| 工具 | description | parameters | 合计字节 |
+|---|---|---|---|
+| `workflow_define` | 423 | 1620 | 2043 |
+| `workflow_start` | 364 | 461 | 825 |
+| `workflow_resume` | 525 | 354 | 879 |
+| `workflow_cancel` | 107 | 174 | 281 |
+| `workflow_status` | 185 | 126 | 311 |
+| `workflow_list` | 149 | 115 | 264 |
+| **合计** | **1753** | **2850** | **4603 ≈ 1500 tokens** |
+
+收敛成单入口只能省下 5 个小工具的参数表（约 1230 字节），换来的是每个 action 的
+required 字段无法再用 JSON Schema 精确表达——参数校验退化。约 300 tokens 的收益
+换校验质量，不划算。
+
+顺带试过按「事实只说一次」削减描述重复：只省 103 字节（2%），而且破坏了与内置
+`workflow` 工具的区分文案，已回退。**减缓 0.3% 的上下文去换模型选错工具的几率，是坏交易。**
+
+真正该盯的是 `workflow_define.steps` 那 1162 字节（占整个 surface 的 25%）。要动它就得把
+嵌套 schema 换成 `type: 'json'` 交给服务端 zod 校验，模型的形状引导随之丢失——等真的
+观察到模型写错步骤形状，再做这个交换。
+
+**② `deferLoading`** — ❌ 不适用
+
+`defer_loading` 依赖路由声明 `toolUpdate`（`'addition-only'` / `'in-history'`）。本机只有
+`llm-deepseek` 适配器声明它；当前使用的 `llm-pi-ai`（magpie / openai-completions）
+没有声明，`toolUpdate` 为 undefined，此时请求发送完整工具列表——加 `deferLoading` 不生效。
 
 ---
 
