@@ -355,6 +355,17 @@ private async reconcile(): Promise<void> {
 
 `entries()` 是快照迭代器（`domain.ts:56`），支持枚举，不需要额外索引表。
 
+**归属判定（v1.2.0 起）**：多进程共享同一存储时，「还有没有人推」不能靠 `ctx.jobs` 回答
+——它是进程内的内存表，看不到别的进程。因此运行记录自带租约：
+
+```ts
+owner: { pid, host, instance, heartbeatAt }
+```
+
+判定顺序：心跳超时（`ownerTimeoutMs`，默认 45s）→ 死；同主机不同 pid →
+`process.kill(pid, 0)`；同进程不同 `instance` → 热替换后的旧实例，已死。
+活跃运行每 `heartbeatMs`（默认 10s）刷新一次心跳。
+
 **关键设计**：`interrupted` **不是终态**，而是一个「等人或等 agent 决策」的可恢复态。`resume()` 会把它改回 `running` 并从 `cursor` 继续。
 
 **重放语义**：`running` 态的 step 重放时，其副作用可能已经发生过。所以：

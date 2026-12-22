@@ -69,6 +69,24 @@ export const DefinitionRecordSchema = z.object({
   versions: z.record(z.string(), DefinitionVersionSchema),
 })
 
+/**
+ * 一次运行的归属租约。
+ *
+ * DSH 的 `ctx.jobs` 是**进程内**的内存表（`jobs-local` 用 Map），看不到别的进程，
+ * 所以「这条 run 还有没有人推」不能靠 job 注册表回答，只能让运行自己带上归属信息。
+ *
+ * 存活判定见服务层 `isOwnerAlive()`：心跳超时即视为死亡；同一台主机上再叠加
+ * pid 探活；同一进程内用 `instance` 区分不同插件实例（热替换后旧实例即算死亡）。
+ */
+export const RunOwnerSchema = z.object({
+  pid: z.number().int().min(1),
+  host: z.string().min(1).max(255),
+  /** 本进程内唯一的实例标识；热替换后新实例的 id 必然不同。 */
+  instance: z.string().min(1).max(64),
+  /** 心跳时间；只有活跃运行会被定期刷新。 */
+  heartbeatAt: z.iso.datetime(),
+})
+
 export const StepStateSchema = z.object({
   status: z.enum(['pending', 'running', 'done', 'failed', 'skipped']),
   attempts: z.number().int().min(0).default(0),
@@ -105,6 +123,8 @@ export const RunRecordSchema = z.object({
   updatedAt: z.iso.datetime(),
   finishedAt: z.iso.datetime().optional(),
   ownerSessionId: z.string().optional(),
+  /** 归属租约；缺失表示历史记录（v1）或从未开始推进。 */
+  owner: RunOwnerSchema.optional(),
   /** kind='human' 暂停时挂起的提问。 */
   pending: z.object({ stepId: Ident, question: z.string() }).optional(),
   error: z.object({ code: z.string(), message: z.string() }).optional(),
@@ -121,6 +141,7 @@ export type ParamSpec = z.infer<typeof ParamSchema>
 export type DefinitionVersion = z.infer<typeof DefinitionVersionSchema>
 export type DefinitionRecord = z.infer<typeof DefinitionRecordSchema>
 export type StepState = z.infer<typeof StepStateSchema>
+export type RunOwner = z.infer<typeof RunOwnerSchema>
 export type RunStatus = z.infer<typeof RunStatusSchema>
 export type RunRecord = z.infer<typeof RunRecordSchema>
 
@@ -134,7 +155,11 @@ export const DOMAIN_NAME = 'agent_workflow'
  */
 export const agentWorkflowDomain = defineDomain({
   name: DOMAIN_NAME,
-  version: 1,
+  version: 2,
+  // v1 的记录只是缺少 owner 字段，当前 schema 里它是 optional，所以能直接读。
+  // 按 DSH 的约定：加了可选字段时 bump 版本 + 声明兼容，而不是原地改 version
+  // ——后者会让已有数据读不出来。
+  compatibleVersions: [1],
   layout: 'per-record',
   tables: {
     // domainTable 的键类型没有默认值，必须显式给出（同 schedule 包的写法）。

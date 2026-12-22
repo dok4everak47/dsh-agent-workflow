@@ -8,6 +8,9 @@
  * 内置 `ctx.workflowEngine` 执行模型当场写的脚本，明确不做 journaling/resume；
  * 本服务执行**命名、版本化、持久化**的工作流定义，重启后可以继续。
  */
+import { randomUUID } from 'node:crypto'
+import { hostname } from 'node:os'
+
 import { Context, Service } from '@deepseek-ai/cordis'
 import Schema from '@deepseek-ai/schemastery'
 import type { Domain } from '@deepseek-ai/dsh-storage-domain'
@@ -18,6 +21,7 @@ import {
   StepSchema,
   type DefinitionVersion,
   type ParamSpec,
+  type RunOwner,
   type RunStatus,
   type StepInput,
 } from './domain.ts'
@@ -55,6 +59,16 @@ declare module '@deepseek-ai/cordis' {
 /** 只取我们关心的那部分内容块形状，避免为了一个文本拼接去依赖完整的 ContentBlock 联合。 */
 type ContentBlockLike = { readonly type: string; readonly text?: string }
 
+/** 同主机上探活另一个 pid；`EPERM` 表示进程存在但无权限发信号。 */
+function pidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (error) {
+    return (error as { code?: string }).code === 'EPERM'
+  }
+}
+
 /** 工具结果里我们关心的部分。 */
 interface ToolResultLike {
   readonly isError: boolean
@@ -91,6 +105,10 @@ export interface Config {
   llmProvider: string
   /** `llm` 步骤的默认 model；步骤自身可用 input.model 覆盖。留空表示未配置。 */
   llmModel: string
+  /** 活跃运行的心跳间隔（毫秒）。 */
+  heartbeatMs: number
+  /** 心跳超过这个时长没刷新，就认为持有者已死，运行可被对账成 interrupted。 */
+  ownerTimeoutMs: number
 }
 
 export const ConfigSchema: Schema<Config> = Schema.object({
@@ -99,6 +117,8 @@ export const ConfigSchema: Schema<Config> = Schema.object({
   reconcileOnStart: Schema.boolean().default(true),
   llmProvider: Schema.string().default(''),
   llmModel: Schema.string().default(''),
+  heartbeatMs: Schema.number().step(1).min(1_000).max(600_000).default(10_000),
+  ownerTimeoutMs: Schema.number().step(1).min(2_000).max(3_600_000).default(45_000),
 })
 
 export interface DefineInput {
@@ -131,8 +151,12 @@ export class AgentWorkflow extends Service {
   private readonly config: Config
   /** 启动对账时被标成 interrupted 的 run，供诊断使用。 */
   private reconciledRunIds: string[] = []
-  /** P1 还没有 job 层，运行是同步推进；这里记录用于取消。 */
+  /** 进行中的运行（本实例持有的），用于取消与心跳。 */
   private readonly controllers = new Map<string, AbortController>()
+  /** 本进程内唯一的实例标识：热替换后新实例 id 必然不同，旧实例的租约即失效。 */
+  private readonly instanceId = randomUUID()
+  private readonly ownerHost = hostname()
+  private heartbeatTimer?: ReturnType<typeof setInterval>
 
   constructor(ctx: Context, config: Config) {
     super(ctx, 'agentWorkflow')
@@ -143,6 +167,8 @@ export class AgentWorkflow extends Service {
     // 从而保证旧实例的域先关掉、新实例再打开。把清理塞进 [Service.init] 的返回值
     // 依赖的是另一套契约，热替换时更容易踩到 already-open。
     ctx.effect(() => async () => {
+      if (this.heartbeatTimer) clearInterval(this.heartbeatTimer)
+      this.heartbeatTimer = undefined
       for (const controller of this.controllers.values()) controller.abort('service disposed')
       this.controllers.clear()
       await this.domain?.close()
@@ -170,8 +196,11 @@ export class AgentWorkflow extends Service {
       runs: domain.table('runs'),
       executors: new Map<string, StepExecutor>(),
       stepTimeoutMs: this.config.stepTimeoutMs,
+      isOwnerAlive: (owner) => this.isOwnerAlive(owner),
       wrapStep: (input, next) => this.ctx.waterfall('agentWorkflow/step', input, next),
     })
+
+    this.startHeartbeat()
 
     // 内建 `tool` 执行器：让工作流步骤能调用任意已注册的工具。
     // 注意这里查的是 `ctx.get('tools')` 而不是构造期捕获的实例——工具服务可能在
@@ -299,6 +328,7 @@ export class AgentWorkflow extends Service {
 
     const run = await engine.createRun(definition, options.params ?? {}, {
       ...(options.ownerSessionId ? { ownerSessionId: options.ownerSessionId } : {}),
+      owner: this.lease(),
     })
 
     const controller = new AbortController()
@@ -377,6 +407,7 @@ export class AgentWorkflow extends Service {
           seq: current.seq + 1,
           cursor: current.cursor + 1,
           updatedAt: at,
+          owner: this.lease(),
           pending: undefined,
           steps: {
             ...current.steps,
@@ -391,6 +422,8 @@ export class AgentWorkflow extends Service {
         status: 'running',
         seq: current.seq + 1,
         updatedAt: at,
+        // 接管归属：从现在起由本实例负责推进并刷新心跳
+        owner: this.lease(),
         // 清掉中断标记，但保留 cursor 与 steps —— 已完成的部分绝不重跑
         error: undefined,
         finishedAt: undefined,
@@ -585,6 +618,52 @@ export class AgentWorkflow extends Service {
       if (chunk.type === 'text-delta') text += chunk.text
     }
     return text
+  }
+
+  /** 本实例当前的归属租约。 */
+  private lease(): RunOwner {
+    return {
+      pid: process.pid,
+      host: this.ownerHost,
+      instance: this.instanceId,
+      heartbeatAt: new Date().toISOString(),
+    }
+  }
+
+  /**
+   * 判断某个租约的持有者是否还活着。
+   *
+   * 三层判据，从弱到强：
+   *   1. 心跳超时 → 死（对远端主机也只能靠这一层，无法跨机探活）；
+   *   2. 同一台主机、不同 pid → `process.kill(pid, 0)` 探活；
+   *   3. 同一台主机、同一 pid → 只有**当前实例**算活着（热替换后旧实例即失效）。
+   */
+  private isOwnerAlive(owner: RunOwner): boolean {
+    const age = Date.now() - Date.parse(owner.heartbeatAt)
+    if (!Number.isFinite(age) || age > this.config.ownerTimeoutMs) return false
+    if (owner.host !== this.ownerHost) return true
+    if (owner.pid !== process.pid) return pidAlive(owner.pid)
+    return owner.instance === this.instanceId
+  }
+
+  /**
+   * 心跳循环：只刷新本实例正在推进的运行。
+   *
+   * 用 `unref()` 让它不阻止进程退出；间隔取 `heartbeatMs`，而判定死活的阈值是
+   * `ownerTimeoutMs`（默认 4.5 倍），留够迟到心跳的余量。
+   */
+  private startHeartbeat(): void {
+    if (this.heartbeatTimer) return
+    this.heartbeatTimer = setInterval(() => {
+      const engine = this.engine
+      if (!engine) return
+      for (const runId of this.controllers.keys()) {
+        void engine.heartbeat(runId).catch(() => {
+          // 心跳失败不该影响主流程；下一轮会重试
+        })
+      }
+    }, this.config.heartbeatMs)
+    this.heartbeatTimer.unref?.()
   }
 
   private assertParams(definition: DefinitionVersion, params: Record<string, JsonValue>): void {

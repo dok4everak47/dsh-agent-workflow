@@ -5,23 +5,29 @@
 
 仓库：`git@github.com:dok4everak47/dsh-agent-workflow.git`
 产品：DeepSeek Harness 的**可持久、可恢复**命名工作流引擎（DSH bundle）
-当前版本：`1.1.0` · 测试：41 个 · 默认分支：`main`
+当前版本：`1.2.0` · 测试：46 个 · 默认分支：`main`
 
 ---
 
-## 0. 三条不可破坏的约束
+## 0. 四条不可破坏的约束
 
-改动前先读这三条。它们不是风格偏好，是踩过坑之后定下来的：
+改动前先读这四条。它们不是风格偏好，是踩过坑之后定下来的：
 
 1. **一次 run 的全部状态变更只走 `runs.update()`**，绝不 `get` → 改 → `put`。
    `storage-domain` 没有多记录事务，单文档原子读-改-写是唯一的原子性来源。
 2. **执行副作用之前必须先落盘「我要执行这一步」**。CLI 关停只有 5 秒宽限然后强制退出，
    不能指望优雅收尾；`reconcile()` 靠这条记录才知道断点在哪。
-3. **源码必须是「可擦除」的 TypeScript**。宿主用裸 Node 加载 `.ts`（原生类型剥离），
+3. **运行必须带归属租约**。`ctx.jobs` 是进程内表，看不到别的进程；`reconcile()` 靠
+   `owner.pid/host/instance/heartbeatAt` 判断「还有没有人推」。新建运行和 resume 都要写入租约，
+   活跃运行要刷新心跳——漏了会让别的进程把这条 run 标成 interrupted。
+4. **源码必须是「可擦除」的 TypeScript**。宿主用裸 Node 加载 `.ts`（原生类型剥离），
    不允许构造函数参数属性、`enum`、`namespace`。用 tsx 跑测试**发现不了**这个问题，
    `tests/bundle.test.ts` 里的裸 Node 加载用例专门守它。
 
 违反任何一条，先停下来改设计，不要在实现里绕。
+
+> 第 3 条的完整判据见 `src/index.ts` 的 `isOwnerAlive()`：心跳超时 → 死；
+> 同主机不同 pid → `process.kill(pid, 0)`；同进程不同 instance → 旧实例已死。
 
 ---
 
@@ -120,7 +126,7 @@ git push origin main --follow-tags
 ```bash
 npm run link:dsh      # 首次或宿主升级后必须跑；否则解析不到 @deepseek-ai/*
 npm run typecheck
-npm test              # 41 个用例，含装配/恢复/热替换/bundle 校验
+npm test              # 46 个用例，含装配/恢复/所有权/热替换/bundle 校验
 ```
 
 **四条硬要求**（缺一不可）：
@@ -168,38 +174,33 @@ npm test              # 41 个用例，含装配/恢复/热替换/bundle 校验
 
 ### P0 — 会让日常使用出事
 
-**① `reconcile()` 没有 job 归属判断**
-- 现象：多个 DSH 进程共享同一存储时，一个进程启动会把另一个进程正在跑的 run 标成 `interrupted`。
-- 现状：`src/engine.ts` 的 `reconcile()` 把所有非终态（除 `awaiting_input`）都判为中断。
-- 验收：接入 `ctx.jobs` 后，`reconcile()` 先查该 run 是否有活着的 job；有则跳过。测试要能构造「另一进程持有一个 running run」的场景。
-
-**② 没有保留期 GC**
+**① 没有保留期 GC**
 - 现象：终态 run 永久堆积，`open()` 要把全部记录读进内存，启动成本随使用次数线性增长。
 - 现状：`Config` 里有 `runRetentionDays` 但没实现。
 - 验收：`ready()` 后跑一次被动 GC，删除已终态且超期的 run；测试覆盖「超期删/未超期留/非终态不删」。
 
 ### P1 — 把能力补齐
 
-**③ `workflow_start` 是同步的**
+**② `workflow_start` 是同步的**
 - 现象：分钟级以上的流程会一直占着工具调用。
 - 验收：接 `ctx.jobs`，默认返回 `runId` 异步推进，新增 `wait` 参数恢复同步行为；job 取消要传导到 `AbortSignal`。
 
-**④ 单步输出无上限**
+**③ 单步输出无上限**
 - 现象：一个 `bash` 步骤输出几十 MB 就让 run 记录膨胀。
 - 验收：单步 `output` 超过阈值（建议 64 KiB）时截断，`StepState` 标记 `truncated: true`，下游插值拿到的是截断后的值并给出提示。
 
-**⑤ `llm` 步骤没有消息历史**
+**④ `llm` 步骤没有消息历史**
 - 现象：只能给一个 `prompt` 单轮调用，多轮对话式步骤做不了。
 - 验收：`input.messages` 支持 `{role, content}` 数组；与 `input.prompt` 二选一，同时给报错。
 
 ### P2 — 只在成本真的成问题时才做
 
-**⑥ 6 个工具收敛成 1 个入口**
+**⑤ 6 个工具收敛成 1 个入口**
 - 现象：6 份 tool schema 每轮都占 prompt。
 - 前提：**先测**。用 `/context` 或等价手段量出 6 个工具实际占多少 token；不到几百 token 就别动。
 - 验收：单个 `workflow` 工具 + `action` 参数分派，参数校验精度不得下降（每个 action 的 required 字段仍要能报错）。
 
-**⑦ `deferLoading`**
+**⑥ `deferLoading`**
 - 前提：确认 provider 支持 `ToolUpdate: 'addition-only'`（Anthropic `defer_loading` 语义）。当前 `magpie`/`openai-completions` 大概率不支持，**不要盲加**。
 
 ---
@@ -208,7 +209,7 @@ npm test              # 41 个用例，含装配/恢复/热替换/bundle 校验
 
 ### 开工前
 
-1. 读 §0 三条约束，读 `docs/design.md` 里与本次改动相关的章节。
+1. 读 §0 四条约束，读 `docs/design.md` 里与本次改动相关的章节。
 2. 确认 `npm test` 在**干净基线**上是绿的。不绿先修基线，别在红上叠。
 3. 确认 `DSH_PROFILE` 和实际进程，再决定动哪个 profile——**曾经对着错误的 profile 排查了 40 分钟**。
 
@@ -230,7 +231,7 @@ npm test              # 41 个用例，含装配/恢复/热替换/bundle 校验
 
 - 跳过测试直接合；「反正只有一行」不是理由。
 - 在 `update()` 的回调里抛异常（后端会当成写入失败，`unknown-state` 还会隔离整个域）。
-- 用构造函数参数属性 / `enum` / `namespace`（见 §0 第 3 条）。
+- 用构造函数参数属性 / `enum` / `namespace`（见 §0 第 4 条）。
 - 为了让测试变绿而放宽断言，或删掉失败用例。
 - 未经测量就做「性能优化」。
 
@@ -240,7 +241,7 @@ npm test              # 41 个用例，含装配/恢复/热替换/bundle 校验
 
 ```bash
 npm run link:dsh      # 把宿主 DSH 的运行时依赖软链进来（首次/宿主升级后）
-npm test              # 41 个装配测试
+npm test              # 46 个装配测试
 npm run typecheck
 npm run reload        # 改完源码让运行中的 DSH 重新加载（不重启）
 

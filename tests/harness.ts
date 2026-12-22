@@ -79,6 +79,8 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
     reconcileOnStart: true,
     llmProvider: '',
     llmModel: '',
+    heartbeatMs: 10_000,
+    ownerTimeoutMs: 45_000,
     ...options.config,
   })
 

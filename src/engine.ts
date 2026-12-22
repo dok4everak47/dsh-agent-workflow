@@ -20,6 +20,7 @@ import type {
   DefinitionRecord,
   DefinitionVersion,
   Retry,
+  RunOwner,
   RunRecord,
   RunStatus,
   StepSpec,
@@ -71,6 +72,13 @@ export interface EngineOptions {
   /** 注入时钟，便于测试断言，也避免直接依赖全局 Date。 */
   readonly now?: () => Date
   /**
+   * 判断某个归属租约是否仍然有效。
+   *
+   * 引擎本身不知道 pid/host，所以由服务层注入。默认恒 false：不知道就当死，
+   * 宁可把 run 标成 interrupted（可恢复）也不要让它永远挂着 running。
+   */
+  readonly isOwnerAlive?: (owner: RunOwner) => boolean
+  /**
    * 步骤执行的可拦截包装。服务层把它接到 `ctx.waterfall('agentWorkflow/step', ...)`，
    * 于是其他插件能在每步前后加日志、指标、超时策略，而不需要改动引擎。
    */
@@ -100,6 +108,7 @@ export class WorkflowEngine {
   private readonly stepTimeoutMs: number
   private readonly now: () => Date
   private readonly wrapStep: EngineOptions['wrapStep']
+  private readonly isOwnerAlive: (owner: RunOwner) => boolean
 
   constructor(options: EngineOptions) {
     this.defs = options.defs
@@ -108,6 +117,7 @@ export class WorkflowEngine {
     this.stepTimeoutMs = options.stepTimeoutMs
     this.now = options.now ?? (() => new Date())
     this.wrapStep = options.wrapStep
+    this.isOwnerAlive = options.isOwnerAlive ?? (() => false)
   }
 
   private timestamp(): string {
@@ -177,7 +187,7 @@ export class WorkflowEngine {
   async createRun(
     definition: DefinitionVersion,
     params: Record<string, JsonValue>,
-    options: { ownerSessionId?: string } = {},
+    options: { ownerSessionId?: string; owner?: RunOwner } = {},
   ): Promise<RunRecord> {
     const order = WorkflowEngine.topoOrder(definition.steps)
     const steps: Record<string, StepState> = {}
@@ -199,10 +209,23 @@ export class WorkflowEngine {
       createdAt: at,
       updatedAt: at,
       ...(options.ownerSessionId ? { ownerSessionId: options.ownerSessionId } : {}),
+      ...(options.owner ? { owner: options.owner } : {}),
     }
 
     await this.runs.put(run.runId, run)
     return run
+  }
+
+  /** 刷新一条运行的归属心跳。没有 owner 的历史记录不动。 */
+  async heartbeat(runId: string): Promise<void> {
+    const run = this.runs.get(runId)
+    if (!run?.owner || isTerminal(run.status)) return
+    const at = this.timestamp()
+    await this.runs.update(runId, (current) =>
+      current.owner && !isTerminal(current.status)
+        ? { ...current, owner: { ...current.owner, heartbeatAt: at } }
+        : current,
+    )
   }
 
   /** 读取定义（run 固定了 defVersion，所以历史 run 永远能解出自己的步骤）。 */
@@ -499,13 +522,20 @@ export class WorkflowEngine {
   /**
    * 启动时对账：把「非终态但没有活进程在推」的 run 标成 interrupted。
    *
-   * P1 还没有 job 层，所以任何非终态 run 在服务刚打开域时都必然是无主的；
-   * P3 接入 ctx.jobs 后，这里会改成先问 job 注册表。
+   * 判据是运行记录自带的归属租约（见 domain.ts 的 RunOwnerSchema）：
+   *
+   * - `awaiting_input` 跳过——那是人在等，不是崩溃；
+   * - `interrupted` 跳过——已经标过了，等 resume；
+   * - 有 owner 且 `isOwnerAlive()` 认为它还活着 → **跳过**。这是多进程共享同一
+   *   存储时不误伤别的进程的关键；
+   * - 其余（无 owner 的历史记录、心跳超时、进程已死）→ 标记 interrupted。
    */
   async reconcile(): Promise<string[]> {
     const touched: string[] = []
     for (const [runId, run] of this.runs.entries()) {
-      if (isTerminal(run.status) || run.status === 'awaiting_input') continue
+      if (isTerminal(run.status)) continue
+      if (run.status === 'awaiting_input' || run.status === 'interrupted') continue
+      if (run.owner && this.isOwnerAlive(run.owner)) continue
       touched.push(runId)
       await this.runs.update(runId, (current) => ({
         ...current,
