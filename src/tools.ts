@@ -157,9 +157,9 @@ export function createWorkflowTools(service: AgentWorkflow): ToolDefinition[] {
   const start = defineTool({
     name: 'workflow_start',
     description:
-      '启动一个已定义工作流的一次运行，返回 runId 与最终状态。' +
-      '**本工具会一直等到运行结束或暂停在需要人工输入的步骤**（当前实现是同步推进），' +
-      '因此适合秒级到分钟级的流程；更长的工作放后台任务更合适。' +
+      '启动一个已定义工作流的一次运行。**默认为后台推进**：立刻返回 runId，' +
+      '运行在宿主 job 里继续，用 workflow_status 查看进度。' +
+      '需要当场拿到结果时传 `wait: true`，它会一直阻塞到运行结束或暂停在需要人工输入的步骤。' +
       '若状态是 awaiting_input，用 workflow_resume 提交答案让它继续。',
     parameters: {
       name: { type: 'string', required: true, description: '工作流名（workflow_define 定义的）' },
@@ -167,6 +167,12 @@ export function createWorkflowTools(service: AgentWorkflow): ToolDefinition[] {
         type: 'object',
         additionalProperties: true,
         description: '传给本次运行的参数，需满足定义里的 params 声明',
+      },
+      wait: {
+        type: 'boolean',
+        description:
+          'true 表示阻塞到运行结束或暂停再返回；默认 false，立刻返回 runId 由后台推进。' +
+          '短流程想直接拿结果时用它。',
       },
     },
     output: {
@@ -193,10 +199,14 @@ export function createWorkflowTools(service: AgentWorkflow): ToolDefinition[] {
     // 运行会改变存储状态，且可能占用较久，不进并行组
     isConcurrencySafe: () => false,
     async execute(args, exec) {
+      // Agent 的会话 id 用来把这次的 job 归属到会话：完成时宿主会把通知投递回来。
+      const agentId = (exec.agent as { id?: unknown } | undefined)?.id
       const view = await service.start(args.name, {
         params: (args.params ?? {}) as Record<string, JsonValue>,
         signal: exec.signal,
         agent: exec.agent,
+        ...(typeof agentId === 'string' ? { agentId } : {}),
+        ...(args.wait === undefined ? {} : { wait: args.wait }),
       })
       return runViewValue(view)
     },

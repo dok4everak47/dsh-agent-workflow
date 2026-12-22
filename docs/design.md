@@ -515,6 +515,7 @@ export interface AgentWorkflowService extends Service {
   define(input: DefineInput): Promise<{ name: string; version: number }>
   listDefinitions(): DefinitionSummary[]              // 同步，来自内存
   start(name: string, params: JsonObject, opts?: { wait?: boolean; agent?: Agent }): Promise<StartResult>
+  // wait 默认 false：交给 ctx.jobs 后台推进，立刻返回；true 则阻塞到终态或暂停
   status(runId: string): RunView | undefined          // 同步
   listRuns(limit?: number): RunSummary[]
   resume(runId: string, answer?: JsonValue): Promise<ResumeResult>
@@ -719,6 +720,7 @@ tests/
 | **P2** | 6 个工具 + schemastery 配置落地 + `agentWorkflow/step` waterfall | agent 走通 `define → start → status` | ✅ 完成 |
 | **P2b** | `kind:'tool'` 步骤执行器（调 `ctx.tools.execute`） | 工作流步骤能调真实工具 | ✅ 完成 |
 | **P2c** | `kind:'llm'` 步骤执行器（调 `ctx.llm.stream`） | 工作流步骤能调模型 | ✅ 完成 |
+| **P1-①** | `workflow_start` 改为 `ctx.jobs` 后台推进 | 不再阻塞工具调用 | ✅ 完成（默认行为变更，`wait: true` 保留旧语义） |
 | **P4** | 打包安装、changelog 重写、README | 在 `dsh-tui` profile 真装一遍并跑通 | ✅ 已装进 `dsh-tui` profile，实测挂载 + 6 个工具注册 |
 
 > **顺序调整**：P3 提前于 P2 完成，因为 `reconcile()` 是整个方案里唯一未曾验证的

@@ -5,7 +5,7 @@
 
 仓库：`git@github.com:dok4everak47/dsh-agent-workflow.git`
 产品：DeepSeek Harness 的**可持久、可恢复**命名工作流引擎（DSH bundle）
-当前版本：`1.3.0` · 测试：51 个 · 默认分支：`main`
+当前版本：`2.0.0` · 测试：55 个 · 默认分支：`main`
 
 ---
 
@@ -126,7 +126,7 @@ git push origin main --follow-tags
 ```bash
 npm run link:dsh      # 首次或宿主升级后必须跑；否则解析不到 @deepseek-ai/*
 npm run typecheck
-npm test              # 51 个用例，含装配/恢复/所有权/GC/热替换/bundle 校验
+npm test              # 55 个用例，含装配/恢复/所有权/后台推进/GC/热替换/bundle 校验
 ```
 
 **四条硬要求**（缺一不可）：
@@ -178,26 +178,22 @@ npm test              # 51 个用例，含装配/恢复/所有权/GC/热替换/b
 
 ### P1 — 把能力补齐
 
-**① `workflow_start` 是同步的**
-- 现象：分钟级以上的流程会一直占着工具调用。
-- 验收：接 `ctx.jobs`，默认返回 `runId` 异步推进，新增 `wait` 参数恢复同步行为；job 取消要传导到 `AbortSignal`。
-
-**② 单步输出无上限**
+**① 单步输出无上限**
 - 现象：一个 `bash` 步骤输出几十 MB 就让 run 记录膨胀。
 - 验收：单步 `output` 超过阈值（建议 64 KiB）时截断，`StepState` 标记 `truncated: true`，下游插值拿到的是截断后的值并给出提示。
 
-**③ `llm` 步骤没有消息历史**
+**② `llm` 步骤没有消息历史**
 - 现象：只能给一个 `prompt` 单轮调用，多轮对话式步骤做不了。
 - 验收：`input.messages` 支持 `{role, content}` 数组；与 `input.prompt` 二选一，同时给报错。
 
 ### P2 — 只在成本真的成问题时才做
 
-**④ 6 个工具收敛成 1 个入口**
+**③ 6 个工具收敛成 1 个入口**
 - 现象：6 份 tool schema 每轮都占 prompt。
 - 前提：**先测**。用 `/context` 或等价手段量出 6 个工具实际占多少 token；不到几百 token 就别动。
 - 验收：单个 `workflow` 工具 + `action` 参数分派，参数校验精度不得下降（每个 action 的 required 字段仍要能报错）。
 
-**⑤ `deferLoading`**
+**④ `deferLoading`**
 - 前提：确认 provider 支持 `ToolUpdate: 'addition-only'`（Anthropic `defer_loading` 语义）。当前 `magpie`/`openai-completions` 大概率不支持，**不要盲加**。
 
 ---
@@ -238,7 +234,7 @@ npm test              # 51 个用例，含装配/恢复/所有权/GC/热替换/b
 
 ```bash
 npm run link:dsh      # 把宿主 DSH 的运行时依赖软链进来（首次/宿主升级后）
-npm test              # 51 个装配测试
+npm test              # 55 个装配测试
 npm run typecheck
 npm run reload        # 改完源码让运行中的 DSH 重新加载（不重启）
 

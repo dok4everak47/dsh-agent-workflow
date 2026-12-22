@@ -12,6 +12,8 @@ import { Context } from '@deepseek-ai/cordis'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import ToolsService from '@deepseek-ai/dsh-tools'
 import * as nativeToolExecutor from '@deepseek-ai/dsh-tool-executor-native'
+import LocalJobRegistry from '@deepseek-ai/dsh-jobs-local'
+import * as toolJobs from '@deepseek-ai/dsh-tool-jobs'
 import Storage from '@deepseek-ai/dsh-storage'
 import * as storageJson from '@deepseek-ai/dsh-storage-json'
 import * as storageDomain from '@deepseek-ai/dsh-storage-domain'
@@ -46,6 +48,8 @@ export interface HarnessOptions {
   tools?: boolean
   /** 是否再挂上原生工具执行器，让 ctx.tools.execute() 真的能分发调用。 */
   executor?: boolean
+  /** 是否挂载 ctx.jobs（jobs-local），用于验证后台推进。 */
+  jobs?: boolean
   /** 覆盖插件配置（如 llmProvider / llmModel）。 */
   config?: Record<string, unknown>
 }
@@ -65,11 +69,18 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
   const root = options.root ?? (await mkdtemp(join(tmpdir(), 'agent-workflow-')))
   const ctx = new Context()
   // ctx.tools 依赖 systemPrompt；两者都挂上，工具注册才会真的发生
-  if (options.tools) {
+  // tool-jobs（后台 job 的 controller 提供者）本身依赖 tools 栈。
+  if (options.tools || options.jobs) {
     ctx.plugin(SystemPrompt)
     ctx.plugin(ToolsService)
   }
   if (options.executor) ctx.plugin(nativeToolExecutor)
+  if (options.jobs) {
+    // jobs-local 只提供注册表；真正让生产方 start() 成功的是 tool-jobs 挂上的
+    // controller（否则报 JOB_CONTROLLER_UNAVAILABLE）。
+    ctx.plugin(LocalJobRegistry)
+    ctx.plugin(toolJobs)
+  }
   ctx.plugin(Storage)
   ctx.plugin(storageJson, { root })
   ctx.plugin(storageDomain, { backend: 'json' })

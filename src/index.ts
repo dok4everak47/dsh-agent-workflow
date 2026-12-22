@@ -36,6 +36,14 @@ import {
   type StepExecutor,
 } from './engine.ts'
 
+// 给后台 job 注册一个自己的 kind。`JobKindMap` 是 merge-extensible 的，
+// 不声明的话 `kind: 'workflow'` 过不了类型（默认只有 `bash`）。
+declare module '@deepseek-ai/dsh-jobs/view' {
+  interface JobKindMap {
+    workflow: 'workflow'
+  }
+}
+
 declare module '@deepseek-ai/cordis' {
   interface Context {
     agentWorkflow: AgentWorkflow
@@ -140,6 +148,13 @@ export interface StartOptions {
   ownerSessionId?: string
   /** 发起本次运行的 Agent。`tool` 步骤要靠它在正确的工具作用域里分发。 */
   agent?: unknown
+  /** 发起方会话 id；有它就能把这次的 job 归属到会话，完成时宿主会通知该 agent。 */
+  agentId?: string
+  /**
+   * `true` 时阻塞到运行结束或暂停（旧行为）；默认 `false`，立刻返回 runId，
+   * 由 `ctx.jobs` 在后台推进。
+   */
+  wait?: boolean
 }
 
 export class AgentWorkflow extends Service {
@@ -341,7 +356,7 @@ export class AgentWorkflow extends Service {
     this.assertParams(definition, options.params ?? {})
 
     const run = await engine.createRun(definition, options.params ?? {}, {
-      ...(options.ownerSessionId ? { ownerSessionId: options.ownerSessionId } : {}),
+      ...(options.agentId ? { ownerSessionId: options.agentId } : {}),
       owner: this.lease(),
     })
 
@@ -353,12 +368,77 @@ export class AgentWorkflow extends Service {
     }
     this.controllers.set(run.runId, controller)
 
+    // 默认走后台：交给 ctx.jobs 推进，立刻返回 runId。
+    // `wait: true` 保留旧的同步语义；没有 jobs 服务的精简组合也只能同步跑。
+    if (options.wait !== true && this.startJob(run.runId, run.name, controller, options)) {
+      return engine.toView(run)
+    }
+
     try {
-      const finished = await engine.advance(run.runId, controller.signal, options.agent)
-      this.emitRunEnd(finished.runId, finished.name, finished.status)
+      const finished = await this.advanceRun(run.runId, controller.signal, options.agent)
       return engine.toView(finished)
     } finally {
       this.controllers.delete(run.runId)
+    }
+  }
+
+  /**
+   * 把一次运行挂到 `ctx.jobs` 上推进，立刻返回是否成功托管。
+   *
+   * 有过 `ctx.jobs` 就带上 `owner`，这样 job 完成时宿主会把通知投递回该 agent；
+   * 但 owner 要求「该 session 名下确有活着的 Agent」，身份不符会抛错，所以整体
+   * 兜一层：托管失败就退回同步推进，而不是让 start 直接失败。
+   */
+  private startJob(
+    runId: string,
+    runName: string,
+    controller: AbortController,
+    options: StartOptions,
+  ): boolean {
+    const jobs = this.ctx.get('jobs')
+    if (!jobs) return false
+
+    try {
+      jobs.start({
+        kind: 'workflow',
+        label: `${runName} [${runId}]`,
+        ...(options.agentId ? { owner: options.agentId as never } : {}),
+        run: () => {
+          const done = this.advanceRun(runId, controller.signal, options.agent)
+            .then((run) => ({
+              status: run.status === 'completed' ? ('completed' as const) : run.status === 'cancelled' ? ('killed' as const) : ('failed' as const),
+              detail: run.error ? `${run.error.code}: ${run.error.message}` : run.status,
+            }))
+            .catch((error: unknown) => ({
+              status: 'failed' as const,
+              detail: error instanceof Error ? error.message : String(error),
+            }))
+            .finally(() => {
+              this.controllers.delete(runId)
+            })
+          return {
+            cancel: (reason?: string) => {
+              controller.abort(new WorkflowError('E_CANCELLED', reason ?? 'job cancelled'))
+            },
+            done,
+          }
+        },
+      })
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  /** 推进到终态或暂停，并统一清理控制器、发出 run-end。 */
+  private async advanceRun(runId: string, signal: AbortSignal, agent?: unknown) {
+    const engine = await this.readyEngine()
+    try {
+      const finished = await engine.advance(runId, signal, agent)
+      this.emitRunEnd(finished.runId, finished.name, finished.status)
+      return finished
+    } finally {
+      this.controllers.delete(runId)
     }
   }
 

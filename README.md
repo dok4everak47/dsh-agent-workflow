@@ -99,7 +99,7 @@ pending ──▶ running ──▶ completed
 | 工具 | 用途 |
 |---|---|
 | `workflow_define` | 定义或更新工作流（同名递增版本） |
-| `workflow_start` | 启动一次运行（同步跑到终态或暂停） |
+| `workflow_start` | 启动一次运行（默认后台推进，`wait: true` 则阻塞到终态或暂停） |
 | `workflow_status` | 读运行状态（有界输出：当前步 + 进度 + 错误） |
 | `workflow_resume` | 恢复 `awaiting_input` 或 `interrupted` 的运行 |
 | `workflow_cancel` | 取消未结束的运行 |
@@ -225,8 +225,7 @@ npm run reload     # 改完源码后让运行中的 DSH 重新加载本插件（
 
 ## 已知限制
 
-- **`workflow_start` 是同步的**：工具会一直等到运行结束或暂停。长流程（分钟级以上）不适合走工具调用，接入 `ctx.jobs` 后台推进是后续工作。
-- **没有并发上限与队列**：同一时刻起多少运行取决于调用方。`ctx.jobs` 接入后由宿主统一限流。
+- **没有并发上限与队列**：同一时刻起多少运行取决于调用方，由 `ctx.jobs` 注册表兜底（`maxConcurrentJobsPerOwner` 之类的限制来自宿主配置，本插件不额外限流）。
 - **归属判定依赖心跳，不依赖 job 注册表**：`ctx.jobs` 是进程内的，看不到别的进程，所以运行靠自带租约
   （`owner.pid/host/instance/heartbeatAt`）判断死活。跨主机共享同一存储时只能信任心跳，
   无法真正探活远端进程。
